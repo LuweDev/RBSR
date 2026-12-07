@@ -1,0 +1,235 @@
+//! Game detection: a fullscreen foreground window whose process uses the GPU.
+
+use std::collections::HashSet;
+
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::Performance::*;
+use windows::Win32::System::Registry::*;
+use windows::Win32::System::Threading::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::*;
+
+use crate::util::{from_wide, wide};
+
+#[derive(Clone, Debug)]
+pub struct WindowInfo {
+    pub hwnd: HWND,
+    pub pid: u32,
+    pub exe_path: String,
+    pub exe: String,
+    pub title: String,
+    pub covers_monitor: bool,
+    pub minimized: bool,
+}
+unsafe impl Send for WindowInfo {}
+
+const SHELL: &[&str] = &[
+    "explorer.exe", "searchhost.exe", "startmenuexperiencehost.exe", "shellexperiencehost.exe", "applicationframehost.exe",
+    "textinputhost.exe", "lockapp.exe", "instantreplay.exe", "systemsettings.exe", "taskmgr.exe", "dwm.exe",
+    "windowsterminal.exe", "openconsole.exe", "conhost.exe", "msedge.exe", "chrome.exe", "firefox.exe", "brave.exe", "opera.exe",
+    "vlc.exe", "mpc-hc64.exe", "mpv.exe", "code.exe", "devenv.exe", "obs64.exe", "discord.exe", "steamwebhelper.exe",
+    "nvidia overlay.exe", "nvidia app.exe", "gamebar.exe", "xboxgamebarwidgets.exe", "powerpnt.exe", "video.ui.exe", "photos.exe",
+];
+
+pub fn process_path(pid: u32) -> String {
+    unsafe {
+        let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return String::new() };
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len).is_ok();
+        let _ = CloseHandle(h);
+        if ok { String::from_utf16_lossy(&buf[..len as usize]) } else { String::new() }
+    }
+}
+
+pub fn exe_name(path: &str) -> String {
+    path.rsplit(['\\', '/']).next().unwrap_or("").to_string()
+}
+
+pub fn window_info(hwnd: HWND) -> Option<WindowInfo> {
+    unsafe {
+        if hwnd.0.is_null() || !IsWindow(Some(hwnd)).as_bool() {
+            return None;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 || pid == std::process::id() {
+            return None;
+        }
+        let path = process_path(pid);
+        let mut t = [0u16; 256];
+        let n = GetWindowTextW(hwnd, &mut t);
+        let title = String::from_utf16_lossy(&t[..n.max(0) as usize]);
+        let minimized = IsIconic(hwnd).as_bool();
+        let mut r = RECT::default();
+        let _ = GetWindowRect(hwnd, &mut r);
+        let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mr = crate::d3d::monitor_rect(mon);
+        let covers = r.left <= mr.left && r.top <= mr.top && r.right >= mr.right && r.bottom >= mr.bottom;
+        Some(WindowInfo { hwnd, pid, exe: exe_name(&path), exe_path: path, title, covers_monitor: covers, minimized })
+    }
+}
+
+/// Display name for clips and the overlay.
+pub fn display_name(w: &WindowInfo) -> String {
+    let t = w.title.trim();
+    if !t.is_empty() && t.chars().count() <= 48 {
+        return t.to_string();
+    }
+    let e = w.exe.trim_end_matches(".exe").trim_end_matches(".EXE");
+    if e.is_empty() { "Game".into() } else { e.to_string() }
+}
+
+pub fn is_shell(exe: &str) -> bool {
+    let e = exe.to_ascii_lowercase();
+    SHELL.contains(&e.as_str())
+}
+
+fn list_has(list: &[String], exe: &str) -> bool {
+    list.iter().any(|x| x.eq_ignore_ascii_case(exe))
+}
+
+/// Executables Windows itself knows to be games (Game Bar's GameConfigStore).
+pub fn known_games() -> HashSet<String> {
+    let mut set = HashSet::new();
+    unsafe {
+        let mut root = HKEY::default();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, w!("System\\GameConfigStore\\Children"), None, KEY_READ, &mut root).is_err() {
+            return set;
+        }
+        let mut i = 0;
+        loop {
+            let mut name = [0u16; 256];
+            let mut len = name.len() as u32;
+            if RegEnumKeyExW(root, i, Some(PWSTR(name.as_mut_ptr())), &mut len, None, None, None, None).is_err() {
+                break;
+            }
+            i += 1;
+            let mut child = HKEY::default();
+            if RegOpenKeyExW(root, PCWSTR(name.as_ptr()), None, KEY_READ, &mut child).is_ok() {
+                let mut buf = [0u16; 1024];
+                let mut sz = (buf.len() * 2) as u32;
+                if RegQueryValueExW(child, w!("MatchedExeFullPath"), None, None, Some(buf.as_mut_ptr() as *mut u8), Some(&mut sz)).is_ok() {
+                    let p = from_wide(&buf);
+                    if !p.is_empty() {
+                        set.insert(exe_name(&p).to_ascii_lowercase());
+                    }
+                }
+                let _ = RegCloseKey(child);
+            }
+        }
+        let _ = RegCloseKey(root);
+    }
+    set
+}
+
+/// Per-process 3D engine utilisation (percent, summed over engines), sampled over `ms`.
+pub fn gpu_3d_usage(pid: u32, ms: u32) -> f64 {
+    unsafe {
+        let mut q = PDH_HQUERY::default();
+        if PdhOpenQueryW(None, 0, &mut q) != 0 {
+            return 0.0;
+        }
+        let path = wide(&format!("\\GPU Engine(pid_{pid}_*engtype_3D)\\Utilization Percentage"));
+        let mut c = PDH_HCOUNTER::default();
+        let mut total = 0.0;
+        if PdhAddEnglishCounterW(q, PCWSTR(path.as_ptr()), 0, &mut c) == 0 {
+            let _ = PdhCollectQueryData(q);
+            std::thread::sleep(std::time::Duration::from_millis(ms as u64));
+            let _ = PdhCollectQueryData(q);
+            let mut size = 0u32;
+            let mut count = 0u32;
+            let _ = PdhGetFormattedCounterArrayW(c, PDH_FMT_DOUBLE, &mut size, &mut count, None);
+            if size > 0 {
+                let mut buf = vec![0u8; size as usize];
+                if PdhGetFormattedCounterArrayW(c, PDH_FMT_DOUBLE, &mut size, &mut count, Some(buf.as_mut_ptr() as *mut PDH_FMT_COUNTERVALUE_ITEM_W)) == 0 {
+                    let items = std::slice::from_raw_parts(buf.as_ptr() as *const PDH_FMT_COUNTERVALUE_ITEM_W, count as usize);
+                    for it in items {
+                        total += it.FmtValue.Anonymous.doubleValue;
+                    }
+                }
+            }
+        }
+        let _ = PdhCloseQuery(q);
+        total
+    }
+}
+
+pub enum Verdict {
+    Game,
+    NotGame,
+    /// Could become a game (e.g. still starting up, not yet fullscreen): look again later.
+    Maybe,
+}
+
+pub fn judge(w: &WindowInfo, include: &[String], exclude: &[String], known: &HashSet<String>) -> Verdict {
+    if w.exe.is_empty() || list_has(exclude, &w.exe) {
+        return Verdict::NotGame;
+    }
+    if list_has(include, &w.exe) {
+        return Verdict::Game;
+    }
+    if is_shell(&w.exe) {
+        return Verdict::NotGame;
+    }
+    let path = w.exe_path.to_ascii_lowercase();
+    if path.starts_with("c:\\windows\\") {
+        return Verdict::NotGame;
+    }
+    if !w.covers_monitor {
+        return Verdict::Maybe;
+    }
+    if known.contains(&w.exe.to_ascii_lowercase()) {
+        return Verdict::Game;
+    }
+    if gpu_3d_usage(w.pid, 1500) >= 3.0 { Verdict::Game } else { Verdict::Maybe }
+}
+
+/// PIDs of running processes with this exe name.
+pub fn pids_of(exe: &str) -> Vec<u32> {
+    use windows::Win32::System::Diagnostics::ToolHelp::*;
+    let mut v = Vec::new();
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return v };
+        let mut e = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+        if Process32FirstW(snap, &mut e).is_ok() {
+            loop {
+                if from_wide(&e.szExeFile).eq_ignore_ascii_case(exe) {
+                    v.push(e.th32ProcessID);
+                }
+                if Process32NextW(snap, &mut e).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snap);
+    }
+    v
+}
+
+/// Running apps that have a visible window: (exe, title) for the "add an app" picker.
+pub fn audio_app_candidates() -> Vec<(String, String)> {
+    unsafe extern "system" fn cb(h: HWND, p: LPARAM) -> BOOL {
+        unsafe {
+            let v = &mut *(p.0 as *mut Vec<(String, String)>);
+            if IsWindowVisible(h).as_bool() && GetWindow(h, GW_OWNER).map(|o| o.0.is_null()).unwrap_or(true) {
+                if let Some(w) = window_info(h) {
+                    if !w.title.is_empty() && !v.iter().any(|(e, _)| e.eq_ignore_ascii_case(&w.exe)) {
+                        let lower = w.exe.to_ascii_lowercase();
+                        if !["explorer.exe", "textinputhost.exe", "applicationframehost.exe", "searchhost.exe"].contains(&lower.as_str()) {
+                            v.push((w.exe.clone(), w.title.clone()));
+                        }
+                    }
+                }
+            }
+        }
+        TRUE
+    }
+    let mut v: Vec<(String, String)> = Vec::new();
+    unsafe {
+        let _ = EnumWindows(Some(cb), LPARAM(&mut v as *mut _ as isize));
+    }
+    v.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+    v
+}

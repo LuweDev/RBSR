@@ -1,0 +1,659 @@
+//! Audio capture (WASAPI), mixing and AAC encoding into the ring.
+//! Track 1 is the mix; with more than one source each source also gets its own track.
+
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering::*};
+use std::sync::mpsc::{Sender, channel};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use windows::Win32::Foundation::*;
+use windows::Win32::Media::Audio::*;
+use windows::Win32::Media::MediaFoundation::*;
+use windows::Win32::System::Com::StructuredStorage::*;
+use windows::Win32::System::Com::*;
+use windows::Win32::System::Threading::*;
+use windows::Win32::System::Variant::VT_BLOB;
+use windows::core::*;
+
+use crate::ring::{RecHdr, Ring};
+use crate::util::{hns_to_qpc, qpc_freq, qpc_now};
+
+pub const RATE: u32 = 48000;
+const LATENCY_SAMPLES: i64 = 4800; // the mixer runs 100 ms behind real time
+const RESYNC: f64 = 2400.0; // 50 ms: beyond this a source is re-placed instead of resampled
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum SourceKind {
+    /// Process tree loopback.
+    Process(u32),
+    /// Loopback of the default render endpoint.
+    System,
+    /// Capture endpoint (microphone) by id.
+    Mic(String),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SourceSpec {
+    pub kind: SourceKind,
+    pub name: String,
+}
+
+// ------------------------------------------------------------------------------------------------ activation
+
+#[implement(IActivateAudioInterfaceCompletionHandler)]
+struct ActivateHandler {
+    tx: Mutex<Option<Sender<std::result::Result<usize, Error>>>>,
+}
+
+impl IActivateAudioInterfaceCompletionHandler_Impl for ActivateHandler_Impl {
+    fn ActivateCompleted(&self, op: Ref<IActivateAudioInterfaceAsyncOperation>) -> Result<()> {
+        let r = (|| -> Result<IAudioClient> {
+            let op = op.ok()?;
+            let mut hr = HRESULT(0);
+            let mut unk: Option<IUnknown> = None;
+            unsafe { op.GetActivateResult(&mut hr, &mut unk)? };
+            hr.ok()?;
+            unk.ok_or_else(|| Error::from(E_FAIL))?.cast()
+        })();
+        if let Some(tx) = self.tx.lock().unwrap().take() {
+            let _ = tx.send(r.map(|c| c.into_raw() as usize));
+        }
+        Ok(())
+    }
+}
+
+fn float_stereo() -> WAVEFORMATEX {
+    WAVEFORMATEX {
+        wFormatTag: 3, // WAVE_FORMAT_IEEE_FLOAT
+        nChannels: 2,
+        nSamplesPerSec: RATE,
+        nAvgBytesPerSec: RATE * 8,
+        nBlockAlign: 8,
+        wBitsPerSample: 32,
+        cbSize: 0,
+    }
+}
+
+struct Capture {
+    client: IAudioClient,
+    cap: IAudioCaptureClient,
+}
+
+fn open_process(pid: u32) -> Result<IAudioClient> {
+    let mut params = AUDIOCLIENT_ACTIVATION_PARAMS {
+        ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
+        Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
+            ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
+                TargetProcessId: pid,
+                ProcessLoopbackMode: PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
+            },
+        },
+    };
+    let mut pv = PROPVARIANT::default();
+    unsafe {
+        let inner = &mut pv.Anonymous.Anonymous;
+        inner.vt = VT_BLOB;
+        inner.Anonymous.blob = BLOB { cbSize: std::mem::size_of::<AUDIOCLIENT_ACTIVATION_PARAMS>() as u32, pBlobData: &mut params as *mut _ as *mut u8 };
+    }
+    let (tx, rx) = channel();
+    let handler: IActivateAudioInterfaceCompletionHandler = ActivateHandler { tx: Mutex::new(Some(tx)) }.into();
+    let _op = unsafe { ActivateAudioInterfaceAsync(VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, &IAudioClient::IID, Some(&pv), &handler)? };
+    // pv points at `params` on this stack frame: wait for completion before returning.
+    let r = rx.recv_timeout(Duration::from_secs(5)).map_err(|_| Error::new(E_FAIL, "process loopback activation timed out"))?;
+    let r = r.map(|p| unsafe { IAudioClient::from_raw(p as *mut std::ffi::c_void) });
+    std::mem::forget(pv); // BLOB data is ours, not CoTaskMem
+    r
+}
+
+fn enumerator() -> Result<IMMDeviceEnumerator> {
+    unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
+}
+
+impl Capture {
+    fn open(kind: &SourceKind) -> Result<Capture> {
+        let (client, loopback) = match kind {
+            SourceKind::Process(pid) => (open_process(*pid)?, true),
+            SourceKind::System => {
+                let d = unsafe { enumerator()?.GetDefaultAudioEndpoint(eRender, eConsole)? };
+                (unsafe { d.Activate::<IAudioClient>(CLSCTX_ALL, None)? }, true)
+            }
+            SourceKind::Mic(id) => {
+                let e = enumerator()?;
+                let d = unsafe {
+                    if id.is_empty() || id == "default" { e.GetDefaultAudioEndpoint(eCapture, eCommunications)? } else { e.GetDevice(&HSTRING::from(id.as_str()))? }
+                };
+                (unsafe { d.Activate::<IAudioClient>(CLSCTX_ALL, None)? }, false)
+            }
+        };
+        let wf = float_stereo();
+        let mut flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+        if loopback {
+            flags |= AUDCLNT_STREAMFLAGS_LOOPBACK;
+        }
+        unsafe {
+            client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 2_000_000, 0, &wf, None)?;
+            let cap: IAudioCaptureClient = client.GetService()?;
+            client.Start()?;
+            Ok(Capture { client, cap })
+        }
+    }
+}
+
+impl Drop for Capture {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.client.Stop();
+        }
+    }
+}
+
+// ------------------------------------------------------------------------------------------------ placement
+
+/// One source's samples on the output timeline. `buf` holds stereo frames for positions [start, start+len).
+struct Placed {
+    spec: SourceSpec,
+    cap: Option<Capture>,
+    buf: VecDeque<[f32; 2]>,
+    start: i64,
+    err_avg: f64,
+    have_err: bool,
+    phase: f64,
+    last: [f32; 2],
+    retry_at: i64,
+    fails: u32,
+}
+
+impl Placed {
+    fn end(&self) -> i64 {
+        self.start + self.buf.len() as i64
+    }
+
+    /// Places a packet whose first frame was captured at QPC `q`.
+    fn place(&mut self, pos: i64, frames: &[[f32; 2]], read_pos: i64) {
+        if self.end() < read_pos || self.buf.is_empty() {
+            self.buf.clear();
+            self.start = read_pos.max(pos);
+            if pos > self.start {
+                self.start = pos;
+            }
+            self.have_err = false;
+        }
+        let err = (pos - self.end()) as f64;
+        self.err_avg = if self.have_err { self.err_avg + (err - self.err_avg) * 0.02 } else { err };
+        self.have_err = true;
+        if err.abs() > RESYNC {
+            if err > 0.0 {
+                // Gap (the source was silent and sent nothing): fill with silence up to the packet.
+                for _ in 0..err as i64 {
+                    self.buf.push_back([0.0, 0.0]);
+                }
+            } else {
+                // Overlap: drop what is already placed past the packet's position.
+                let keep = (pos - self.start).max(0) as usize;
+                self.buf.truncate(keep);
+            }
+            self.err_avg = 0.0;
+            self.phase = 0.0;
+            for f in frames {
+                self.buf.push_back(*f);
+            }
+            self.last = *frames.last().unwrap_or(&[0.0, 0.0]);
+            return;
+        }
+        // Drift: resample slightly so the average placement error goes to zero over ~10 s.
+        let adj = (self.err_avg / (RATE as f64 * 10.0)).clamp(-0.002, 0.002);
+        let step = 1.0 / (1.0 + adj); // input frames per output frame
+        let n = frames.len() as f64;
+        let mut x = self.phase;
+        while x < n {
+            let i = x.floor() as usize;
+            let t = (x - i as f64) as f32;
+            let a = if i == 0 { self.last } else { frames[i - 1] };
+            let b = frames[i];
+            // a..b interpolation where position i corresponds to frames[i]; x in [i, i+1) blends a->b
+            let _ = a;
+            let c = if i + 1 < frames.len() { frames[i + 1] } else { b };
+            self.buf.push_back([b[0] + (c[0] - b[0]) * t, b[1] + (c[1] - b[1]) * t]);
+            x += step;
+        }
+        self.phase = x - n;
+        self.last = *frames.last().unwrap();
+    }
+
+    fn take(&mut self, read_pos: i64, n: usize, out: &mut [[f32; 2]]) {
+        // Discard anything before read_pos.
+        while self.start < read_pos && !self.buf.is_empty() {
+            self.buf.pop_front();
+            self.start += 1;
+        }
+        if self.buf.is_empty() {
+            self.start = read_pos;
+        }
+        for (k, o) in out.iter_mut().enumerate().take(n) {
+            let p = read_pos + k as i64;
+            *o = if p >= self.start && ((p - self.start) as usize) < self.buf.len() { self.buf[(p - self.start) as usize] } else { [0.0, 0.0] };
+        }
+        let consume = ((read_pos + n as i64) - self.start).clamp(0, self.buf.len() as i64) as usize;
+        self.buf.drain(..consume);
+        self.start += consume as i64;
+        if self.buf.is_empty() {
+            self.start = read_pos + n as i64;
+        }
+    }
+}
+
+// ------------------------------------------------------------------------------------------------ AAC encoder
+
+const CLSID_AAC_ENCODER: GUID = GUID::from_u128(0x93AF0C51_2275_45d2_A35B_F2BA21CAED00);
+
+struct Aac {
+    mft: IMFTransform,
+    out_size: u32,
+    provides: bool,
+    pcm: Vec<i16>,
+}
+
+impl Aac {
+    fn new(kbps: u32) -> Result<Aac> {
+        unsafe {
+            let mft: IMFTransform = CoCreateInstance(&CLSID_AAC_ENCODER, None, CLSCTX_INPROC_SERVER)?;
+            let out = MFCreateMediaType()?;
+            out.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
+            out.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_AAC)?;
+            out.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
+            out.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, RATE)?;
+            out.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, 2)?;
+            out.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, kbps * 1000 / 8)?;
+            out.SetUINT32(&MF_MT_AAC_PAYLOAD_TYPE, 0)?;
+            let inp = MFCreateMediaType()?;
+            inp.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
+            inp.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_PCM)?;
+            inp.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
+            inp.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, RATE)?;
+            inp.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, 2)?;
+            inp.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, 4)?;
+            inp.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, RATE * 4)?;
+            mft.SetOutputType(0, &out, 0)?;
+            mft.SetInputType(0, &inp, 0)?;
+            mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
+            mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
+            let info = mft.GetOutputStreamInfo(0)?;
+            let provides = info.dwFlags & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32 | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0 as u32) != 0;
+            Ok(Aac { mft, out_size: info.cbSize.max(8192), provides, pcm: Vec::new() })
+        }
+    }
+
+    /// Feeds stereo frames whose first frame is at sample position `pos`; emits (sample position, AAC frame).
+    fn push(&mut self, pos: i64, frames: &[[f32; 2]], out: &mut Vec<(i64, Vec<u8>)>) -> Result<()> {
+        self.pcm.clear();
+        for f in frames {
+            self.pcm.push((f[0].clamp(-1.0, 1.0) * 32767.0) as i16);
+            self.pcm.push((f[1].clamp(-1.0, 1.0) * 32767.0) as i16);
+        }
+        unsafe {
+            let bytes = (self.pcm.len() * 2) as u32;
+            let buf = MFCreateMemoryBuffer(bytes)?;
+            let mut p = std::ptr::null_mut();
+            buf.Lock(&mut p, None, None)?;
+            std::ptr::copy_nonoverlapping(self.pcm.as_ptr() as *const u8, p, bytes as usize);
+            buf.Unlock()?;
+            buf.SetCurrentLength(bytes)?;
+            let s = MFCreateSample()?;
+            s.AddBuffer(&buf)?;
+            s.SetSampleTime(pos * 10_000_000 / RATE as i64)?;
+            s.SetSampleDuration(frames.len() as i64 * 10_000_000 / RATE as i64)?;
+            self.mft.ProcessInput(0, &s, 0)?;
+            self.drain(out)
+        }
+    }
+
+    fn drain(&mut self, out: &mut Vec<(i64, Vec<u8>)>) -> Result<()> {
+        unsafe {
+            loop {
+                let sample = if self.provides {
+                    None
+                } else {
+                    let s = MFCreateSample()?;
+                    s.AddBuffer(&MFCreateMemoryBuffer(self.out_size)?)?;
+                    Some(s)
+                };
+                let mut db = [MFT_OUTPUT_DATA_BUFFER { dwStreamID: 0, pSample: std::mem::ManuallyDrop::new(sample), dwStatus: 0, pEvents: std::mem::ManuallyDrop::new(None) }];
+                let mut status = 0u32;
+                let r = self.mft.ProcessOutput(0, &mut db, &mut status);
+                let s = std::mem::ManuallyDrop::take(&mut db[0].pSample);
+                let _ = std::mem::ManuallyDrop::take(&mut db[0].pEvents);
+                match r {
+                    Ok(()) => {
+                        if let Some(s) = s {
+                            let t = s.GetSampleTime().unwrap_or(0);
+                            let b = s.ConvertToContiguousBuffer()?;
+                            let mut p = std::ptr::null_mut();
+                            let mut len = 0u32;
+                            b.Lock(&mut p, None, Some(&mut len))?;
+                            let v = std::slice::from_raw_parts(p, len as usize).to_vec();
+                            b.Unlock()?;
+                            if !v.is_empty() {
+                                out.push((t * RATE as i64 / 10_000_000, v));
+                            }
+                        }
+                    }
+                    Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(()),
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------------------------------------------ engine
+
+pub struct AudioConfig {
+    pub sources: Vec<SourceSpec>,
+    pub kbps: u32,
+}
+
+struct Shared {
+    stop: AtomicBool,
+    paused: AtomicBool,
+    pending: Mutex<Option<Vec<SourceSpec>>>,
+    pub levels: Mutex<Vec<f32>>,
+}
+
+pub struct Audio {
+    shared: Arc<Shared>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Audio {
+    pub fn start(cfg: AudioConfig, ring: Arc<Ring>) -> Audio {
+        let shared = Arc::new(Shared { stop: AtomicBool::new(false), paused: AtomicBool::new(false), pending: Mutex::new(None), levels: Mutex::new(Vec::new()) });
+        let sh = shared.clone();
+        let thread = std::thread::Builder::new().name("ir-audio".into()).spawn(move || audio_thread(sh, cfg, ring)).ok();
+        Audio { shared, thread }
+    }
+
+    pub fn set_paused(&self, p: bool) {
+        self.shared.paused.store(p, SeqCst);
+    }
+
+    /// Replaces the source set (takes effect within one tick).
+    pub fn set_sources(&self, s: Vec<SourceSpec>) {
+        *self.shared.pending.lock().unwrap() = Some(s);
+    }
+}
+
+impl Drop for Audio {
+    fn drop(&mut self) {
+        self.shared.stop.store(true, SeqCst);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+fn track_names(sources: &[SourceSpec]) -> Vec<String> {
+    let mut v = vec![if sources.len() > 1 { "Mix".to_string() } else { sources.first().map(|s| s.name.clone()).unwrap_or_else(|| "Audio".into()) }];
+    if sources.len() > 1 {
+        v.extend(sources.iter().map(|s| s.name.clone()));
+    }
+    v
+}
+
+fn audio_thread(sh: Arc<Shared>, cfg: AudioConfig, ring: Arc<Ring>) {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let _ = MFStartup(MF_VERSION, MFSTARTUP_LITE);
+    }
+    let mut task_idx = 0u32;
+    let task = unsafe { windows::Win32::System::Threading::AvSetMmThreadCharacteristicsW(w!("Audio"), &mut task_idx).ok() };
+    let freq = qpc_freq();
+    let mut t0 = qpc_now();
+    let mut read_pos: i64 = 0;
+    let mut sources: Vec<Placed> = Vec::new();
+    let mut encoders: Vec<Aac> = Vec::new();
+    let mut names: Vec<String> = Vec::new();
+    let mut fade_in = 0usize;
+    let mut was_paused = false;
+    let mut want = Some(cfg.sources.clone());
+    let mut packets = Vec::new();
+    let mut scratch: Vec<[f32; 2]> = Vec::new();
+    let mut mix: Vec<[f32; 2]> = Vec::new();
+    let mut per: Vec<Vec<[f32; 2]>> = Vec::new();
+    let mut enc_pos: i64 = 0;
+
+    while !sh.stop.load(Relaxed) {
+        if let Some(p) = sh.pending.lock().unwrap().take() {
+            want = Some(p);
+        }
+        if let Some(specs) = want.take() {
+            let now = qpc_now();
+            // Keep already-open sources that are still wanted.
+            let mut old: Vec<Placed> = std::mem::take(&mut sources);
+            for s in &specs {
+                if let Some(i) = old.iter().position(|o| &o.spec == s) {
+                    sources.push(old.remove(i));
+                } else {
+                    sources.push(Placed { spec: s.clone(), cap: None, buf: VecDeque::new(), start: read_pos, err_avg: 0.0, have_err: false, phase: 0.0, last: [0.0; 2], retry_at: now, fails: 0 });
+                }
+            }
+            let new_names = track_names(&specs);
+            if new_names != names || encoders.is_empty() {
+                names = new_names;
+                ring.set_audio_tracks(names.clone());
+                encoders = names.iter().filter_map(|_| Aac::new(cfg.kbps).map_err(|e| crate::log!("AAC encoder: {e}")).ok()).collect();
+                // Restart the encoder timeline at the current read position.
+                enc_pos = read_pos;
+                crate::log!("audio tracks: {:?}", names);
+            }
+        }
+
+        // Open (or reopen) sources.
+        let now = qpc_now();
+        for s in sources.iter_mut() {
+            if s.cap.is_none() && now >= s.retry_at {
+                match Capture::open(&s.spec.kind) {
+                    Ok(c) => {
+                        crate::log!("audio source open: {} ({:?})", s.spec.name, s.spec.kind);
+                        s.cap = Some(c);
+                        s.fails = 0;
+                    }
+                    Err(e) => {
+                        s.fails += 1;
+                        if s.fails <= 3 {
+                            crate::log!("audio source {} failed: {e}", s.spec.name);
+                        }
+                        s.retry_at = now + freq * (2 + 3 * s.fails.min(10) as i64);
+                    }
+                }
+            }
+        }
+
+        // Read every source.
+        let paused = sh.paused.load(Relaxed);
+        for s in sources.iter_mut() {
+            let mut lost = false;
+            if let Some(c) = s.cap.as_ref().map(|c| c.cap.clone()) {
+                loop {
+                    let next = match unsafe { c.GetNextPacketSize() } {
+                        Ok(n) => n,
+                        Err(_) => {
+                            lost = true;
+                            break;
+                        }
+                    };
+                    if next == 0 {
+                        break;
+                    }
+                    let mut data = std::ptr::null_mut();
+                    let mut frames = 0u32;
+                    let mut flags = 0u32;
+                    let mut qpc_pos = 0u64;
+                    if unsafe { c.GetBuffer(&mut data, &mut frames, &mut flags, None, Some(&mut qpc_pos)) }.is_err() {
+                        lost = true;
+                        break;
+                    }
+                    let q = if qpc_pos != 0 { hns_to_qpc(qpc_pos as i64) } else { qpc_now() - (frames as i64 * freq / RATE as i64) };
+                    if !paused && frames > 0 {
+                        scratch.clear();
+                        if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 || data.is_null() {
+                            scratch.resize(frames as usize, [0.0, 0.0]);
+                        } else {
+                            let sl = unsafe { std::slice::from_raw_parts(data as *const [f32; 2], frames as usize) };
+                            scratch.extend_from_slice(sl);
+                        }
+                        let pos = (q - t0) as i128 * RATE as i128 / freq as i128;
+                        s.place(pos as i64, &scratch, read_pos);
+                    }
+                    unsafe {
+                        let _ = c.ReleaseBuffer(frames);
+                    }
+                }
+            }
+            if lost {
+                crate::log!("audio source lost: {}", s.spec.name);
+                s.cap = None;
+                s.retry_at = qpc_now() + freq;
+            }
+        }
+
+        // Mix up to (now - latency).
+        let now_pos = ((qpc_now() - t0) as i128 * RATE as i128 / freq as i128) as i64;
+        let target = now_pos - LATENCY_SAMPLES;
+        if paused {
+            was_paused = true;
+            read_pos = target.max(read_pos);
+            for s in sources.iter_mut() {
+                s.buf.clear();
+                s.start = read_pos;
+            }
+            enc_pos = read_pos;
+        } else if target > read_pos {
+            if was_paused {
+                was_paused = false;
+                fade_in = (RATE / 50) as usize; // 20 ms
+                // Resuming: the encoder timeline jumps with the pause (the pause is cut from clips).
+                for e in encoders.iter_mut() {
+                    let _ = e.drain(&mut Vec::new());
+                }
+                enc_pos = read_pos;
+            }
+            let n = (target - read_pos).min(RATE as i64) as usize;
+            mix.clear();
+            mix.resize(n, [0.0, 0.0]);
+            per.resize_with(sources.len(), Vec::new);
+            let mut levels = Vec::with_capacity(sources.len());
+            for (i, s) in sources.iter_mut().enumerate() {
+                per[i].clear();
+                per[i].resize(n, [0.0, 0.0]);
+                s.take(read_pos, n, &mut per[i]);
+                let mut peak = 0f32;
+                for (m, v) in mix.iter_mut().zip(per[i].iter()) {
+                    m[0] += v[0];
+                    m[1] += v[1];
+                    peak = peak.max(v[0].abs()).max(v[1].abs());
+                }
+                levels.push(peak);
+            }
+            *sh.levels.lock().unwrap() = levels;
+            // Soft limit the mix.
+            if sources.len() > 1 {
+                for m in mix.iter_mut() {
+                    for c in m.iter_mut() {
+                        if c.abs() > 0.9 {
+                            *c = c.signum() * (0.9 + 0.1 * ((c.abs() - 0.9) / 0.1).tanh());
+                        }
+                    }
+                }
+            }
+            if fade_in > 0 {
+                let total = (RATE / 50) as usize;
+                let tracks = std::iter::once(&mut mix).chain(per.iter_mut());
+                for t in tracks {
+                    for (k, f) in t.iter_mut().enumerate().take(fade_in.min(n)) {
+                        let g = (total - fade_in + k) as f32 / total as f32;
+                        f[0] *= g;
+                        f[1] *= g;
+                    }
+                }
+                fade_in = fade_in.saturating_sub(n);
+            }
+            // Encode: track 0 = mix, then one per source (if several).
+            for (ti, e) in encoders.iter_mut().enumerate() {
+                let data = if ti == 0 { &mix } else { per.get(ti - 1).unwrap_or(&mix) };
+                packets.clear();
+                if let Err(err) = e.push(read_pos - enc_pos, data, &mut packets) {
+                    crate::log!("AAC encode error: {err}");
+                    continue;
+                }
+                for (spos, bytes) in packets.drain(..) {
+                    let abs = enc_pos + spos;
+                    let pts = t0 + (abs as i128 * freq as i128 / RATE as i128) as i64;
+                    ring.push(RecHdr { stream: (ti + 1) as u8, key: true, seg: 0, pts, size: bytes.len() as u32 }, &bytes);
+                }
+            }
+            read_pos += n as i64;
+        }
+        // Keep t0 near now to avoid large positions over very long sessions (rebased every hour).
+        if read_pos > RATE as i64 * 3600 && !paused {
+            let shift = read_pos;
+            t0 += (shift as i128 * freq as i128 / RATE as i128) as i64;
+            read_pos -= shift;
+            enc_pos -= shift;
+            for s in sources.iter_mut() {
+                s.start -= shift;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    drop(sources);
+    drop(encoders);
+    if let Some(t) = task {
+        unsafe {
+            let _ = windows::Win32::System::Threading::AvRevertMmThreadCharacteristics(t);
+        }
+    }
+    unsafe {
+        let _ = MFShutdown();
+        CoUninitialize();
+    }
+}
+
+// ------------------------------------------------------------------------------------------------ devices
+
+#[derive(Clone, Debug)]
+pub struct Endpoint {
+    pub id: String,
+    pub name: String,
+}
+
+pub fn list_mics() -> Vec<Endpoint> {
+    let mut v = Vec::new();
+    unsafe {
+        let Ok(e) = enumerator() else { return v };
+        let Ok(c) = e.EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE) else { return v };
+        let n = c.GetCount().unwrap_or(0);
+        for i in 0..n {
+            let Ok(d) = c.Item(i) else { continue };
+            let id = d.GetId().map(|p| {
+                let s = p.to_string().unwrap_or_default();
+                CoTaskMemFree(Some(p.0 as *const _));
+                s
+            });
+            let Ok(id) = id else { continue };
+            let name = d
+                .OpenPropertyStore(STGM_READ)
+                .and_then(|ps| ps.GetValue(&windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName))
+                .map(|pv| pv.to_string())
+                .unwrap_or_else(|_| "Microphone".into());
+            v.push(Endpoint { id, name });
+        }
+    }
+    v
+}
+
+// Silence the unused warning for the Threading glob on some builds.
+#[allow(unused)]
+fn _unused() -> PROCESS_ACCESS_RIGHTS {
+    PROCESS_QUERY_LIMITED_INFORMATION
+}
