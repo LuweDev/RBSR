@@ -2,7 +2,7 @@
 //! Track 1 is the mix; with more than one source each source also gets its own track.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::*};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -20,6 +20,14 @@ use crate::ring::{RecHdr, Ring};
 use crate::util::{hns_to_qpc, qpc_freq, qpc_now};
 
 pub const RATE: u32 = 48000;
+
+static MIC_GAIN: AtomicU32 = AtomicU32::new(0x3f80_0000); // 1.0
+
+/// Microphone level applied in the mixer (0..2).
+pub fn set_mic_gain(g: f32) {
+    MIC_GAIN.store(g.clamp(0.0, 2.0).to_bits(), Relaxed);
+}
+
 const LATENCY_SAMPLES: i64 = 4800; // the mixer runs 100 ms behind real time
 const RESYNC: f64 = 2400.0; // 50 ms: beyond this a source is re-placed instead of resampled
 
@@ -78,6 +86,9 @@ fn float_stereo() -> WAVEFORMATEX {
 struct Capture {
     client: IAudioClient,
     cap: IAudioCaptureClient,
+    /// Opened as "the default device": (flow, role, endpoint id). When Windows switches the default (headphones
+    /// plugged in, a new output picked), the old device keeps working silently, so this is checked and reopened.
+    follows: Option<(EDataFlow, ERole, String)>,
 }
 
 fn open_process(pid: u32) -> Result<IAudioClient> {
@@ -110,12 +121,29 @@ fn enumerator() -> Result<IMMDeviceEnumerator> {
     unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
 }
 
+fn endpoint_id(d: &IMMDevice) -> Option<String> {
+    unsafe {
+        let p = d.GetId().ok()?;
+        let s = p.to_string().ok();
+        CoTaskMemFree(Some(p.0 as *const _));
+        s
+    }
+}
+
+/// Id of the current default endpoint for a flow and role.
+fn default_id(flow: EDataFlow, role: ERole) -> Option<String> {
+    unsafe { endpoint_id(&enumerator().ok()?.GetDefaultAudioEndpoint(flow, role).ok()?) }
+}
+
 impl Capture {
     fn open(kind: &SourceKind) -> Result<Capture> {
+        let mut follows = None;
         let (client, loopback) = match kind {
+            // Process loopback follows the default output by itself.
             SourceKind::Process(pid) => (open_process(*pid)?, true),
             SourceKind::System => {
                 let d = unsafe { enumerator()?.GetDefaultAudioEndpoint(eRender, eConsole)? };
+                follows = endpoint_id(&d).map(|id| (eRender, eConsole, id));
                 (unsafe { d.Activate::<IAudioClient>(CLSCTX_ALL, None)? }, true)
             }
             SourceKind::Mic(id) => {
@@ -123,6 +151,9 @@ impl Capture {
                 let d = unsafe {
                     if id.is_empty() || id == "default" { e.GetDefaultAudioEndpoint(eCapture, eCommunications)? } else { e.GetDevice(&HSTRING::from(id.as_str()))? }
                 };
+                if id.is_empty() || id == "default" {
+                    follows = endpoint_id(&d).map(|id| (eCapture, eCommunications, id));
+                }
                 (unsafe { d.Activate::<IAudioClient>(CLSCTX_ALL, None)? }, false)
             }
         };
@@ -135,7 +166,7 @@ impl Capture {
             client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 2_000_000, 0, &wf, None)?;
             let cap: IAudioCaptureClient = client.GetService()?;
             client.Start()?;
-            Ok(Capture { client, cap })
+            Ok(Capture { client, cap, follows })
         }
     }
 }
@@ -206,15 +237,14 @@ impl Placed {
         let step = 1.0 / (1.0 + adj); // input frames per output frame
         let n = frames.len() as f64;
         let mut x = self.phase;
+        // Linear interpolation one frame behind the input, so the step across packets blends from the previous
+        // packet's last frame instead of holding the final frame of this one.
         while x < n {
             let i = x.floor() as usize;
             let t = (x - i as f64) as f32;
             let a = if i == 0 { self.last } else { frames[i - 1] };
             let b = frames[i];
-            // a..b interpolation where position i corresponds to frames[i]; x in [i, i+1) blends a->b
-            let _ = a;
-            let c = if i + 1 < frames.len() { frames[i + 1] } else { b };
-            self.buf.push_back([b[0] + (c[0] - b[0]) * t, b[1] + (c[1] - b[1]) * t]);
+            self.buf.push_back([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]);
             x += step;
         }
         self.phase = x - n;
@@ -357,7 +387,6 @@ struct Shared {
     stop: AtomicBool,
     paused: AtomicBool,
     pending: Mutex<Option<Vec<SourceSpec>>>,
-    pub levels: Mutex<Vec<f32>>,
 }
 
 pub struct Audio {
@@ -367,7 +396,7 @@ pub struct Audio {
 
 impl Audio {
     pub fn start(cfg: AudioConfig, ring: Arc<Ring>) -> Audio {
-        let shared = Arc::new(Shared { stop: AtomicBool::new(false), paused: AtomicBool::new(false), pending: Mutex::new(None), levels: Mutex::new(Vec::new()) });
+        let shared = Arc::new(Shared { stop: AtomicBool::new(false), paused: AtomicBool::new(false), pending: Mutex::new(None) });
         let sh = shared.clone();
         let thread = std::thread::Builder::new().name("ir-audio".into()).spawn(move || audio_thread(sh, cfg, ring)).ok();
         Audio { shared, thread }
@@ -406,7 +435,7 @@ fn audio_thread(sh: Arc<Shared>, cfg: AudioConfig, ring: Arc<Ring>) {
         let _ = MFStartup(MF_VERSION, MFSTARTUP_LITE);
     }
     let mut task_idx = 0u32;
-    let task = unsafe { windows::Win32::System::Threading::AvSetMmThreadCharacteristicsW(w!("Audio"), &mut task_idx).ok() };
+    let task = unsafe { AvSetMmThreadCharacteristicsW(w!("Audio"), &mut task_idx).ok() };
     let freq = qpc_freq();
     let mut t0 = qpc_now();
     let mut read_pos: i64 = 0;
@@ -421,6 +450,7 @@ fn audio_thread(sh: Arc<Shared>, cfg: AudioConfig, ring: Arc<Ring>) {
     let mut mix: Vec<[f32; 2]> = Vec::new();
     let mut per: Vec<Vec<[f32; 2]>> = Vec::new();
     let mut enc_pos: i64 = 0;
+    let mut next_default_check = qpc_now();
 
     while !sh.stop.load(Relaxed) {
         if let Some(p) = sh.pending.lock().unwrap().take() {
@@ -465,6 +495,19 @@ fn audio_thread(sh: Arc<Shared>, cfg: AudioConfig, ring: Arc<Ring>) {
                         }
                         s.retry_at = now + freq * (2 + 3 * s.fails.min(10) as i64);
                     }
+                }
+            }
+        }
+
+        // Default device switched: reopen sources that follow it (every 2 s; cheap).
+        if now >= next_default_check {
+            next_default_check = now + freq * 2;
+            for s in sources.iter_mut() {
+                let moved = s.cap.as_ref().and_then(|c| c.follows.as_ref()).is_some_and(|(flow, role, id)| default_id(*flow, *role).is_some_and(|cur| &cur != id));
+                if moved {
+                    crate::log!("audio: default device changed, reopening {}", s.spec.name);
+                    s.cap = None;
+                    s.retry_at = now;
                 }
             }
         }
@@ -542,20 +585,24 @@ fn audio_thread(sh: Arc<Shared>, cfg: AudioConfig, ring: Arc<Ring>) {
             mix.clear();
             mix.resize(n, [0.0, 0.0]);
             per.resize_with(sources.len(), Vec::new);
-            let mut levels = Vec::with_capacity(sources.len());
             for (i, s) in sources.iter_mut().enumerate() {
                 per[i].clear();
                 per[i].resize(n, [0.0, 0.0]);
                 s.take(read_pos, n, &mut per[i]);
-                let mut peak = 0f32;
+                if matches!(s.spec.kind, SourceKind::Mic(_)) {
+                    let g = f32::from_bits(MIC_GAIN.load(Relaxed));
+                    if (g - 1.0).abs() > 1e-4 {
+                        for v in per[i].iter_mut() {
+                            v[0] *= g;
+                            v[1] *= g;
+                        }
+                    }
+                }
                 for (m, v) in mix.iter_mut().zip(per[i].iter()) {
                     m[0] += v[0];
                     m[1] += v[1];
-                    peak = peak.max(v[0].abs()).max(v[1].abs());
                 }
-                levels.push(peak);
             }
-            *sh.levels.lock().unwrap() = levels;
             // Soft limit the mix.
             if sources.len() > 1 {
                 for m in mix.iter_mut() {
@@ -604,13 +651,14 @@ fn audio_thread(sh: Arc<Shared>, cfg: AudioConfig, ring: Arc<Ring>) {
                 s.start -= shift;
             }
         }
-        std::thread::sleep(Duration::from_millis(20));
+        // Well inside the mixer's 100 ms latency (and WASAPI's 2 s buffer): 25 wakeups a second is enough.
+        std::thread::sleep(Duration::from_millis(40));
     }
     drop(sources);
     drop(encoders);
     if let Some(t) = task {
         unsafe {
-            let _ = windows::Win32::System::Threading::AvRevertMmThreadCharacteristics(t);
+            let _ = AvRevertMmThreadCharacteristics(t);
         }
     }
     unsafe {
@@ -635,12 +683,7 @@ pub fn list_mics() -> Vec<Endpoint> {
         let n = c.GetCount().unwrap_or(0);
         for i in 0..n {
             let Ok(d) = c.Item(i) else { continue };
-            let id = d.GetId().map(|p| {
-                let s = p.to_string().unwrap_or_default();
-                CoTaskMemFree(Some(p.0 as *const _));
-                s
-            });
-            let Ok(id) = id else { continue };
+            let Some(id) = endpoint_id(&d) else { continue };
             let name = d
                 .OpenPropertyStore(STGM_READ)
                 .and_then(|ps| ps.GetValue(&windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName))
@@ -652,8 +695,3 @@ pub fn list_mics() -> Vec<Endpoint> {
     v
 }
 
-// Silence the unused warning for the Threading glob on some builds.
-#[allow(unused)]
-fn _unused() -> PROCESS_ACCESS_RIGHTS {
-    PROCESS_QUERY_LIMITED_INFORMATION
-}

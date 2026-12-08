@@ -2,7 +2,6 @@
 
 use std::collections::HashMap;
 
-use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D::*;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -293,11 +292,6 @@ impl Converter {
         }
         Ok(())
     }
-}
-
-#[allow(dead_code)]
-pub fn full_rect(w: u32, h: u32) -> RECT {
-    RECT { left: 0, top: 0, right: w as i32, bottom: h as i32 }
 }
 
 const E_NOTIMPL_HR: HRESULT = HRESULT(0x80004001u32 as i32);

@@ -277,7 +277,6 @@ pub struct Overlay {
     pending: NavInput,
     events: Vec<Event>,
     pointer_seen: bool,
-    trigger: f32,
     kb_hook: HHOOK,
     mouse_hook: HHOOK,
     start: Instant,
@@ -287,7 +286,6 @@ pub struct Overlay {
     thumbs: Thumbnailer,
     thumb_tex: HashMap<PathBuf, (ID3D11Texture2D, u64)>,
     next_user_id: u64,
-    pub monitor: HMONITOR,
     prev_foreground: HWND,
     frames: u64,
     follow: bool,
@@ -318,7 +316,7 @@ impl Overlay {
             }
             let hinst = GetModuleHandleW(None)?;
             let hwnd = CreateWindowExW(ex, CLASS, w!("Instant Replay"), WS_POPUP, rc.left, rc.top, w as i32, h as i32, None, None, Some(hinst.into()), None)?;
-            if !crate::util::test_mode() {
+            if !crate::util::test_mode() && !settings.overlay_in_recordings {
                 let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
             }
 
@@ -413,7 +411,6 @@ impl Overlay {
                 pending: NavInput::default(),
                 events: Vec::new(),
                 pointer_seen: false,
-                trigger: 0.0,
                 kb_hook,
                 mouse_hook,
                 start: Instant::now(),
@@ -423,7 +420,6 @@ impl Overlay {
                 thumbs: Thumbnailer::new(),
                 thumb_tex: HashMap::new(),
                 next_user_id: 100,
-                monitor,
                 prev_foreground,
                 frames: 0,
                 follow,
@@ -456,11 +452,6 @@ impl Overlay {
         self.wake();
     }
 
-    pub fn set_trigger(&mut self, t: f32) {
-        self.trigger = t;
-        self.wake();
-    }
-
     pub fn set_pad_connected(&mut self, c: bool) {
         if self.ui.pad_connected != c {
             self.ui.pad_connected = c;
@@ -485,13 +476,13 @@ impl Overlay {
         for e in evs {
             match e {
                 HookEv::Key { vk, mods } => {
-                    if let Some(which) = self.ui.capturing_hotkey {
-                        let _ = which;
+                    if self.ui.capturing_hotkey.is_some() {
                         if vk == VK_ESCAPE.0 as u32 && mods == 0 {
                             self.ui.capturing_hotkey = None;
-                        } else {
+                        } else if mods != 0 || bare_hotkey_ok(vk) {
                             self.ui.captured_key = Some(Hotkey { mods, vk });
                         }
+                        // A plain letter or digit would be taken from every app (and the game): keep waiting.
                         continue;
                     }
                     if hotkey_overlay.vk == vk && hotkey_overlay.mods == mods {
@@ -598,7 +589,6 @@ impl Overlay {
         }
 
         let input = std::mem::take(&mut self.pending);
-        let input = NavInput { trigger: self.trigger, ..input };
         self.nav.begin(input);
 
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(self.width as f32 / self.ppp, self.height as f32 / self.ppp));
@@ -634,9 +624,6 @@ impl Overlay {
         if self.nav.deferred.is_some() {
             self.next_frame = Some(now);
         }
-        if self.trigger.abs() > 0.15 {
-            self.next_frame = Some(now + Duration::from_millis(16));
-        }
 
         // Actions the overlay handles itself.
         for a in std::mem::take(&mut self.ui.actions) {
@@ -647,7 +634,10 @@ impl Overlay {
                     self.ui.player = None;
                     self.painter.user.remove(&PLAYER_TEX);
                     match Player::open(&self.dev, &p) {
-                        Ok(pl) => self.player = Some(pl),
+                        Ok(pl) => {
+                            pl.set_volume(self.ui.settings.player_volume);
+                            self.player = Some(pl);
+                        }
                         Err(e) => {
                             log!("player: {e}");
                             self.ui.screen = Screen::Library;
@@ -667,6 +657,14 @@ impl Overlay {
                 Action::Seek(t) => {
                     if let Some(p) = &self.player {
                         p.seek(t.clamp(0.0, p.duration().max(0.0)));
+                    }
+                }
+                Action::Volume(v) => {
+                    if let Some(p) = &self.player {
+                        p.set_volume(v);
+                        if v > 0.0 && p.muted() {
+                            p.set_muted(false);
+                        }
                     }
                 }
                 Action::ToggleMute => {
@@ -786,6 +784,12 @@ pub const PAD_Y: u32 = 8;
 pub const PAD_LB: u32 = 9;
 pub const PAD_RB: u32 = 10;
 pub const PAD_MENU: u32 = 11;
+
+/// Keys that may be a hotkey without a modifier: ones games and typing rarely use.
+fn bare_hotkey_ok(vk: u32) -> bool {
+    matches!(vk, 0x70..=0x87) // F1-F24
+        || [VK_PAUSE, VK_SCROLL, VK_SNAPSHOT, VK_INSERT].iter().any(|k| k.0 as u32 == vk)
+}
 
 /// True when the window covers its whole monitor (a fullscreen game rather than the desktop).
 fn fullscreen_front(w: HWND) -> bool {

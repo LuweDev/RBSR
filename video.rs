@@ -3,7 +3,7 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering::*};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use windows::Foundation::Metadata::ApiInformation;
@@ -71,7 +71,6 @@ struct Job {
 struct Held {
     frame: Direct3D11CaptureFrame,
     slot_idx: i64,
-    arrive: i64,
 }
 
 struct CapState {
@@ -86,13 +85,11 @@ struct CapState {
     last_slot: i64,
     period: i64,
     pool_size: SizeInt32,
+    /// Capture format: 8-bit BGRA for an SDR display, FP16 scRGB for HDR (tone mapped by the converter).
+    pixel_format: DirectXPixelFormat,
     winrt_dev: IDirect3DDevice,
     pool: Option<Direct3D11CaptureFramePool>,
     session: Option<GraphicsCaptureSession>,
-    rate_window_start: i64,
-    rate_window_count: u64,
-    interval_ms: f64,
-    has_interval: bool,
     stopped: bool,
 }
 
@@ -124,8 +121,13 @@ pub struct VideoPipeline {
     pub out_w: u32,
     pub out_h: u32,
     pub fps: u32,
-    pub target: Target,
     pub monitor: HMONITOR,
+}
+
+fn capture_format(hdr: bool) -> DirectXPixelFormat {
+    // On an SDR display the composed image is 8-bit anyway: FP16 would only double the copy the compositor makes for
+    // every delivered frame and the bandwidth the converter reads.
+    if hdr { DirectXPixelFormat::R16G16B16A16Float } else { DirectXPixelFormat::B8G8R8A8UIntNormalized }
 }
 
 fn monitor_of(t: Target) -> HMONITOR {
@@ -182,14 +184,12 @@ impl VideoPipeline {
         // NV12 pool, shared with the encoder device.
         let mut pool_tex = Vec::new();
         let mut pool_enc = Vec::new();
-        let dev1: ID3D11Device1 = enc_dev.device.cast()?;
         for _ in 0..POOL {
             let t = d3d::create_tex(&dev.device, cfg.out_w, cfg.out_h, DXGI_FORMAT_NV12, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, D3D11_RESOURCE_MISC_SHARED)?;
             let res: IDXGIResource = t.cast()?;
             let h = unsafe { res.GetSharedHandle()? };
             let mut opened: Option<ID3D11Texture2D> = None;
             unsafe { enc_dev.device.OpenSharedResource(h, &mut opened)? };
-            let _ = &dev1;
             pool_tex.push(t);
             pool_enc.push(opened.ok_or_else(|| Error::new(E_FAIL, "OpenSharedResource"))?);
         }
@@ -207,7 +207,8 @@ impl VideoPipeline {
         };
 
         // Encoder.
-        let shared_cell: Arc<Mutex<Option<Arc<Shared>>>> = Arc::new(Mutex::new(None));
+        // Set once the pipeline exists (the encoder is created first); packets before that are stamped "now".
+        let shared_cell: Arc<OnceLock<Arc<Shared>>> = Arc::new(OnceLock::new());
         let ring2 = ring.clone();
         let fps = cfg.fps;
         let p = EncParams {
@@ -229,14 +230,13 @@ impl VideoPipeline {
             let mut seg: Option<u32> = None;
             Box::new(move |data: &[u8], key: bool, idx: u64| {
                 let s = seg.get_or_insert_with(|| ring.begin_segment(VideoParams { codec, width: w, height: h, fps }));
-                let sh = sc.lock().unwrap().clone();
-                let pts = match &sh {
-                    Some(sh) => sh.pts_anchor.load(Relaxed) + idx as i64 * sh.period - sh.latency.load(Relaxed),
+                let pts = match sc.get() {
+                    Some(sh) => {
+                        sh.counters.bytes.fetch_add(data.len() as u64, Relaxed);
+                        sh.pts_anchor.load(Relaxed) + idx as i64 * sh.period - sh.latency.load(Relaxed)
+                    }
                     None => qpc_now(),
                 };
-                if let Some(sh) = &sh {
-                    sh.counters.bytes.fetch_add(data.len() as u64, Relaxed);
-                }
                 ring.push(RecHdr { stream: STREAM_VIDEO, key, seg: *s, pts, size: data.len() as u32 }, data);
             })
         })
@@ -245,7 +245,8 @@ impl VideoPipeline {
         let encoder_name = encoder.vendor_name;
         crate::log!("video: encoder {} {:?}", encoder_name, codec);
 
-        let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&winrt_dev, DirectXPixelFormat::R16G16B16A16Float, WGC_BUFFERS, size)?;
+        let pixel_format = capture_format(hdr);
+        let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&winrt_dev, pixel_format, WGC_BUFFERS, size)?;
         let session = pool.CreateCaptureSession(&item)?;
         let cls = HSTRING::from("Windows.Graphics.Capture.GraphicsCaptureSession");
         if ApiInformation::IsPropertyPresent(&cls, &HSTRING::from("IsCursorCaptureEnabled")).unwrap_or(false) {
@@ -276,13 +277,10 @@ impl VideoPipeline {
                 last_slot: -1,
                 period,
                 pool_size: size,
+                pixel_format,
                 winrt_dev,
                 pool: Some(pool.clone()),
                 session: Some(session.clone()),
-                rate_window_start: 0,
-                rate_window_count: 0,
-                interval_ms,
-                has_interval,
                 stopped: false,
             }),
             free: Mutex::new((0..POOL).collect()),
@@ -297,7 +295,7 @@ impl VideoPipeline {
             latency: AtomicI64::new(0),
             period,
         });
-        *shared_cell.lock().unwrap() = Some(shared.clone());
+        let _ = shared_cell.set(shared.clone());
 
         // Encoder thread.
         let sh = shared.clone();
@@ -318,7 +316,7 @@ impl VideoPipeline {
         session.StartCapture()?;
         let _ = item;
 
-        Ok(VideoPipeline { shared, enc_thread: Some(enc_thread), codec, encoder_name, out_w: cfg.out_w, out_h: cfg.out_h, fps: cfg.fps, target, monitor })
+        Ok(VideoPipeline { shared, enc_thread: Some(enc_thread), codec, encoder_name, out_w: cfg.out_w, out_h: cfg.out_h, fps: cfg.fps, monitor })
     }
 
     pub fn set_paused(&self, p: bool) {
@@ -332,6 +330,17 @@ impl VideoPipeline {
         let (hdr, white, peak) = d3d::hdr_info(self.monitor);
         if let Ok(mut c) = self.shared.cap.lock() {
             c.conv.set_hdr(hdr, white, peak);
+            // HDR switched on or off: capture in the matching format from the next frame on.
+            let want = capture_format(hdr);
+            if want != c.pixel_format && !c.stopped {
+                c.pixel_format = want;
+                let (dev, size) = (c.winrt_dev.clone(), c.pool_size);
+                if let Some(p) = &c.pool {
+                    let _ = p.Recreate(&dev, want, WGC_BUFFERS, size);
+                }
+                c.conv.forget_sources();
+                crate::log!("capture: HDR {hdr}, format {:?}", want.0);
+            }
         }
     }
 
@@ -340,6 +349,10 @@ impl VideoPipeline {
     }
 
     pub fn stop(&mut self) {
+        // Called by stop_recording and again on drop: only the first call does anything.
+        if self.enc_thread.is_none() {
+            return;
+        }
         {
             let mut c = self.shared.cap.lock().unwrap();
             c.stopped = true;
@@ -418,13 +431,10 @@ fn on_frame(sh: &Arc<Shared>, pool: &Direct3D11CaptureFramePool) {
 
     // Pace on arrival time: one frame per output slot.
     if c.anchor == 0 {
-        // Keep the slot grid continuous across pauses: continue from the previous anchor if there was one.
+        // Keep the slot grid continuous across pauses: slot numbers stay global, counted from the first anchor.
         let prev = sh.pts_anchor.load(Relaxed);
         if prev != 0 {
-            let idx = (arrive - period / 2 - prev) / period;
-            c.anchor = prev + idx * period;
-            c.last_slot = idx - 1;
-            // Slot numbers stay global: anchor stays at prev.
+            c.last_slot = (arrive - period / 2 - prev) / period - 1;
             c.anchor = prev;
         } else {
             c.anchor = arrive - period / 2;
@@ -455,8 +465,9 @@ fn on_frame(sh: &Arc<Shared>, pool: &Direct3D11CaptureFramePool) {
         if (cs.Width != c.pool_size.Width || cs.Height != c.pool_size.Height) && cs.Width > 0 && cs.Height > 0 {
             c.pool_size = cs;
             let dev = c.winrt_dev.clone();
+            let fmt = c.pixel_format;
             if let Some(p) = &c.pool {
-                let _ = p.Recreate(&dev, DirectXPixelFormat::R16G16B16A16Float, WGC_BUFFERS, cs);
+                let _ = p.Recreate(&dev, fmt, WGC_BUFFERS, cs);
             }
             c.conv.forget_sources();
             crate::log!("capture: content size {}x{}", cs.Width, cs.Height);
@@ -467,7 +478,7 @@ fn on_frame(sh: &Arc<Shared>, pool: &Direct3D11CaptureFramePool) {
     if c.batch.is_empty() {
         sh.batch_since.store(arrive, Relaxed);
     }
-    c.batch.push(Held { frame, slot_idx: slot, arrive });
+    c.batch.push(Held { frame, slot_idx: slot });
     if c.batch.len() >= BATCH {
         process_batch(sh, &mut c);
     }
@@ -511,7 +522,6 @@ fn process_batch(sh: &Shared, c: &mut CapState) {
                 }
             }
         }
-        let _ = h.arrive;
     }
     c.fence_value += 1;
     let v = c.fence_value;

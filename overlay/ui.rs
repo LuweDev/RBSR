@@ -18,7 +18,7 @@ pub const ACCENT: Color32 = Color32::from_rgb(238, 239, 242);
 const ACCENT_DIM: Color32 = Color32::from_rgb(158, 161, 168);
 /// Text on light (selected) surfaces.
 const INK: Color32 = Color32::from_rgb(18, 19, 22);
-const CARD: Color32 = Color32::from_rgba_premultiplied(16, 16, 18, 242);
+const CARD: Color32 = Color32::from_rgba_premultiplied(16, 16, 18, 255);
 const PANEL: Color32 = Color32::from_rgba_premultiplied(40, 41, 45, 255);
 const PANEL_HI: Color32 = Color32::from_rgba_premultiplied(62, 63, 68, 255);
 const TEXT: Color32 = Color32::from_rgb(240, 242, 247);
@@ -30,13 +30,10 @@ pub mod icon {
     pub const SETTINGS: &str = "\u{E713}";
     pub const LIBRARY: &str = "\u{E8B9}";
     pub const CLOSE: &str = "\u{E711}";
-    pub const BACK: &str = "\u{E72B}";
-    pub const SAVE: &str = "\u{E896}";
     pub const PLAY: &str = "\u{E768}";
     pub const PAUSE: &str = "\u{E769}";
     pub const VIDEO: &str = "\u{E714}";
     pub const AUDIO: &str = "\u{E767}";
-    pub const MEMORY: &str = "\u{E950}";
     pub const PAD: &str = "\u{E7FC}";
     pub const GENERAL: &str = "\u{E770}";
     pub const FOLDER: &str = "\u{E838}";
@@ -92,6 +89,7 @@ pub enum Action {
     TogglePlay,
     Seek(f64),
     ToggleMute,
+    Volume(f32),
     Delete(PathBuf),
     Reveal(PathBuf),
     RefreshLibrary,
@@ -123,7 +121,8 @@ pub struct UiState {
     pub captured_key: Option<Hotkey>,
     delete_armed: Option<(PathBuf, Instant)>,
     pub actions: Vec<Action>,
-    pub opened: Instant,
+    /// Settings changed while a slider is being dragged: applied on release, not every frame.
+    settings_dirty: bool,
     pub pad_connected: bool,
     scroll: f32,
     pub open_buffered: f64,
@@ -154,7 +153,7 @@ impl UiState {
             captured_key: None,
             delete_armed: None,
             actions: Vec::new(),
-            opened: Instant::now(),
+            settings_dirty: false,
             pad_connected: false,
             scroll: 0.0,
             open_buffered,
@@ -165,7 +164,8 @@ impl UiState {
 
     /// What an overlay save can cover: the buffer as it was when the overlay opened (the clip ends there).
     fn buffered(&self) -> f64 {
-        self.open_buffered
+        // While recording carries on with the overlay open, the live buffer counts (the clip ends at the save).
+        if self.settings.pause_while_overlay { self.open_buffered } else { self.status.buffered_secs.max(self.open_buffered) }
     }
 
     fn change(&mut self) {
@@ -314,14 +314,6 @@ const TILE_GAP: f32 = 12.0;
 const TILE_MIN_W: f32 = 128.0;
 const TILE_MAX_W: f32 = 176.0;
 
-/// The tiles on the home bar: the presets, then everything buffered.
-fn tiles(buffered: f64) -> Vec<(f64, bool)> {
-    let mut v: Vec<(f64, bool)> = CHIPS.iter().map(|&c| (c, false)).collect();
-    if buffered >= 1.0 && !CHIPS.iter().any(|&c| (c - buffered.floor()).abs() < 0.5) {
-        v.push((buffered.floor(), true));
-    }
-    v
-}
 
 struct BarLayout {
     bar: Rect,
@@ -346,8 +338,7 @@ fn bar_layout(screen: Rect, n_tiles: usize) -> BarLayout {
 
 /// The home screen's starting focus: the last length used, if it can be saved now.
 pub fn home_focus(st: &UiState) -> Id {
-    let t = tiles(st.buffered());
-    let i = t.iter().position(|(c, _)| (c - st.dur).abs() < 0.5 && *c <= st.buffered() + 0.5).unwrap_or(0);
+    let i = CHIPS.iter().position(|c| (c - st.dur).abs() < 0.5 && *c <= st.buffered() + 0.5).unwrap_or(0);
     Id::unique(("tile", i))
 }
 
@@ -367,13 +358,19 @@ fn panel_rect(area: Rect, w: f32, h: f32) -> Rect {
 /// Dark fade behind the bar so it reads over any game without dimming the rest of the screen.
 fn bottom_shade(ui: &Ui, screen: Rect, bar_top: f32) {
     // Strips rather than a vertex-coloured mesh: raw meshes can't rely on the font atlas's white texel.
-    let fade = 160.0;
-    let steps = 22;
-    for i in 0..steps {
-        let t0 = i as f32 / steps as f32;
-        let y0 = bar_top - fade + fade * t0;
-        let a = (235.0 * (t0 + 0.5 / steps as f32).powf(1.6)) as u8;
-        ui.painter().rect_filled(Rect::from_min_max(pos2(screen.min.x, y0), pos2(screen.max.x, y0 + fade / steps as f32 + 0.5)), CornerRadius::ZERO, Color32::from_black_alpha(a));
+    // One-pixel rows with ordered dithering between alpha steps, so there are no visible bands.
+    let fade = 160.0_f32;
+    let ppp = ui.ctx().pixels_per_point();
+    let rows = (fade * ppp).ceil() as i32;
+    let h = 1.0 / ppp;
+    let top = bar_top - fade;
+    const BAYER: [f32; 4] = [0.0, 0.5, 0.25, 0.75];
+    for i in 0..rows {
+        let t = (i as f32 + 0.5) / rows as f32;
+        let a = 235.0 * t.powf(1.6);
+        let a = (a.floor() + if a.fract() > BAYER[(i & 3) as usize] { 1.0 } else { 0.0 }).min(255.0) as u8;
+        let y0 = top + i as f32 * h;
+        ui.painter().rect_filled(Rect::from_min_max(pos2(screen.min.x, y0), pos2(screen.max.x, y0 + h)), CornerRadius::ZERO, Color32::from_black_alpha(a));
     }
     ui.painter().rect_filled(Rect::from_min_max(pos2(screen.min.x, bar_top), screen.max), CornerRadius::ZERO, Color32::from_black_alpha(246));
 }
@@ -393,7 +390,7 @@ fn glow(ui: &Ui, r: Rect, radius: f32, t: f32) {
 
 pub fn draw(ctx: &egui::Context, st: &mut UiState, nav: &mut Nav) {
     let screen = ctx.content_rect();
-    let lay = bar_layout(screen, tiles(st.buffered()).len());
+    let lay = bar_layout(screen, CHIPS.len());
     egui::Area::new(Id::unique("root")).fixed_pos(Pos2::ZERO).order(egui::Order::Background).show(ctx, |ui| {
         ui.set_min_size(screen.size());
         let full_player = st.screen == Screen::Player && st.player_full;
@@ -507,7 +504,8 @@ fn status_line(ui: &Ui, st: &UiState, pos: Pos2, max_w: f32) -> f32 {
         x += 22.0 + w;
     }
     if s.recording && !s.paused {
-        ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
+        // The dot's slow pulse: 10 redraws a second look smooth and keep the overlay light on the GPU.
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
     }
     x.min(pos.x + max_w)
 }
@@ -567,10 +565,10 @@ fn main_bar(ui: &mut Ui, st: &mut UiState, nav: &mut Nav, lay: &BarLayout, live:
     }
 
     // Tiles: each saves that much on click.
-    let list = tiles(buffered);
+    let list = &CHIPS;
     let top = ya + 22.0 + if lay.meter_row { 34.0 } else { 0.0 } + 16.0;
     let rows_n = list.len().div_ceil(lay.per_row);
-    for (i, &(secs, all)) in list.iter().enumerate() {
+    for (i, &secs) in list.iter().enumerate() {
         let (row, col) = (i / lay.per_row, i % lay.per_row);
         let in_row = if row + 1 == rows_n { list.len() - row * lay.per_row } else { lay.per_row };
         let row_w = in_row as f32 * lay.tile_w + (in_row as f32 - 1.0) * TILE_GAP;
@@ -592,12 +590,7 @@ fn main_bar(ui: &mut Ui, st: &mut UiState, nav: &mut Nav, lay: &BarLayout, live:
             ring(ui, nav, r, true, 16.0);
         }
         let col_main = if enabled { TEXT } else { TEXT_OFF };
-        if all {
-            ui.painter().text(pos2(r.center().x, r.center().y - 9.0), Align2::CENTER_CENTER, "Everything", bold(18.0), col_main);
-            ui.painter().text(pos2(r.center().x, r.center().y + 13.0), Align2::CENTER_CENTER, fmt_short(secs), font(14.0), if enabled { TEXT_DIM } else { TEXT_OFF });
-        } else {
-            ui.painter().text(r.center(), Align2::CENTER_CENTER, format!("Last {}", fmt_short(secs)), bold(19.0), col_main);
-        }
+        ui.painter().text(r.center(), Align2::CENTER_CENTER, format!("Last {}", fmt_short(secs)), bold(19.0), col_main);
         if enabled && (resp.clicked() || act) {
             st.dur = secs;
             st.actions.push(Action::Save(secs));
@@ -618,7 +611,7 @@ fn main_bar(ui: &mut Ui, st: &mut UiState, nav: &mut Nav, lay: &BarLayout, live:
     // Hint line.
     let hy = inner.max.y - 8.0;
     let msg = if buffered < 1.0 {
-        if st.status.recording { "Buffering…".to_string() } else { "Nothing recorded yet".to_string() }
+        if st.status.recording { String::new() } else { "Nothing recorded yet".to_string() }
     } else if st.pad_connected {
         "Ⓐ  save    Ⓨ  clips    ☰  settings    Ⓑ  close".to_string()
     } else {
@@ -727,7 +720,11 @@ fn settings_screen(ui: &mut Ui, st: &mut UiState, nav: &mut Nav, area: Rect, tab
             ui.ctx().request_repaint();
         }
     }
-    if serde_json::to_string(&before).ok() != serde_json::to_string(&st.settings).ok() {
+    if before != st.settings {
+        st.settings_dirty = true;
+    }
+    if st.settings_dirty && !ui.input(|i| i.pointer.any_down()) {
+        st.settings_dirty = false;
         st.change();
     }
     Some(r)
@@ -895,13 +892,45 @@ fn audio_tab(ui: &mut Ui, st: &mut UiState, nav: &mut Nav, c: Rect) {
         let j = (cur as i32 + step).rem_euclid(ids.len() as i32) as usize;
         st.settings.mic_device = ids[j].clone();
     }
+    if !st.settings.mic_device.is_empty() {
+        // Mic level in clips only; the Windows level is left alone.
+        let r = rw.next(ui, "Mic volume");
+        let id = Id::unique("micgain");
+        let resp = ui.interact(r, id, Sense::click_and_drag());
+        let (focused, _) = nav.item(id, r, Kind::Adjust);
+        let vw = 92.0;
+        let track = Rect::from_min_max(pos2(r.min.x + 12.0, r.center().y - 5.0), pos2(r.max.x - vw - 16.0, r.center().y + 5.0));
+        let f = (st.settings.mic_gain / 2.0).clamp(0.0, 1.0);
+        let p = ui.painter();
+        p.rect_filled(track, CornerRadius::same(5), PANEL);
+        p.rect_filled(Rect::from_min_max(track.min, pos2(track.min.x + track.width() * f, track.max.y)), CornerRadius::same(5), ACCENT);
+        p.circle_filled(pos2(track.min.x + track.width() * f, track.center().y), 12.0, TEXT);
+        ring(ui, nav, r, focused, 22.0);
+        p.text(pos2(r.max.x - 4.0, r.center().y), Align2::RIGHT_CENTER, format!("{}%", (st.settings.mic_gain * 100.0).round() as i32), bold(17.0), TEXT);
+        if let Some(pos) = resp.interact_pointer_pos() {
+            if resp.dragged() || resp.clicked() {
+                let f = ((pos.x - track.min.x) / track.width()).clamp(0.0, 1.0);
+                st.settings.mic_gain = (f * 40.0).round() / 20.0;
+                nav.set_focus(id);
+            }
+        }
+        if focused && nav.adjust != 0 {
+            st.settings.mic_gain = (st.settings.mic_gain + nav.adjust as f32 * 0.05).clamp(0.0, 2.0);
+        }
+    }
     let r = rw.next(ui, "Bitrate");
     let rates = [128u32, 160, 192];
     if let Some(i) = segmented(ui, nav, Id::unique("abr"), r, &["128k", "160k", "192k"], rates.iter().position(|x| *x == st.settings.audio_kbps).unwrap_or(2), &[]) {
         st.settings.audio_kbps = rates[i];
     }
     let tracks = if st.settings.all_desktop_audio { 1 } else { 1 + st.settings.extra_apps.len() } + (!st.settings.mic_device.is_empty()) as usize;
-    let note = if tracks > 1 { format!("{} sources: one mixed track plus one track each", tracks) } else { "Game only".to_string() };
+    let note = if tracks > 1 {
+        format!("{} sources: one mixed track plus one track each", tracks)
+    } else if st.settings.all_desktop_audio {
+        "Desktop audio".to_string()
+    } else {
+        "Game only".to_string()
+    };
     ui.painter().text(pos2(c.min.x, c.max.y - 8.0), Align2::LEFT_BOTTOM, note, font(14.0), TEXT_DIM);
 }
 
@@ -963,12 +992,16 @@ fn hotkey_row(ui: &mut Ui, st: &mut UiState, nav: &mut Nav, r: Rect, which: u8) 
     }
     if capturing {
         if let Some(k) = st.captured_key.take() {
-            if which == 0 {
-                st.settings.hotkey_save = k;
-            } else {
-                st.settings.hotkey_overlay = k;
+            // The other action's key can't be reused (only one of them could be registered).
+            let other = if which == 0 { st.settings.hotkey_overlay } else { st.settings.hotkey_save };
+            if k != other {
+                if which == 0 {
+                    st.settings.hotkey_save = k;
+                } else {
+                    st.settings.hotkey_overlay = k;
+                }
+                st.capturing_hotkey = None;
             }
-            st.capturing_hotkey = None;
         }
     }
     let clear = Rect::from_min_size(pos2(r.min.x + 232.0, r.min.y), vec2(r.height(), r.height()));
@@ -1100,10 +1133,17 @@ fn general_tab(ui: &mut Ui, st: &mut UiState, nav: &mut Nav, c: Rect) {
     if toggle(ui, nav, Id::unique("takesfocus"), Rect::from_min_size(r.min, vec2(64.0, 36.0)).translate(vec2(0.0, 4.0)), st.settings.overlay_takes_focus) {
         st.settings.overlay_takes_focus = !st.settings.overlay_takes_focus;
     }
+    let r = rw.next(ui, "Show overlay in clips");
+    if toggle(ui, nav, Id::unique("ovrec"), Rect::from_min_size(r.min, vec2(64.0, 36.0)).translate(vec2(0.0, 4.0)), st.settings.overlay_in_recordings) {
+        st.settings.overlay_in_recordings = !st.settings.overlay_in_recordings;
+    }
     ui.painter().text(pos2(c.min.x, c.max.y - 4.0), Align2::LEFT_BOTTOM, concat!("Instant Replay ", env!("CARGO_PKG_VERSION"), "  ·  GPL-3.0"), font(13.0), TEXT_OFF);
 }
 
 // ------------------------------------------------------------------------------------------------ library
+
+/// Thumbnails round their top corners to match the card.
+const THUMB_CORNERS: CornerRadius = CornerRadius { nw: 16, ne: 16, sw: 0, se: 0 };
 
 fn library_screen(ui: &mut Ui, st: &mut UiState, nav: &mut Nav, area: Rect) -> Option<Rect> {
     let r = panel_rect(area, 1180.0, 760.0);
@@ -1117,7 +1157,9 @@ fn library_screen(ui: &mut Ui, st: &mut UiState, nav: &mut Nav, area: Rect) -> O
     if button(ui, nav, Id::unique("libfolder"), fr, Some(icon::FOLDER), "Folder", false, true) {
         st.actions.push(Action::OpenFolder);
     }
-    let area = Rect::from_min_max(pos2(inner.min.x, inner.min.y + 64.0), pos2(inner.max.x, inner.max.y - 24.0));
+    // The grid sits inside `area` with room for the focus outline; drawing is clipped to `view`.
+    let view = Rect::from_min_max(pos2(inner.min.x - 6.0, inner.min.y + 56.0), pos2(inner.max.x + 6.0, inner.max.y - 18.0));
+    let area = view.shrink(8.0);
     if st.clips.is_empty() {
         ui.painter().text(area.center(), Align2::CENTER_CENTER, "No clips yet", bold(22.0), TEXT_DIM);
         return Some(r);
@@ -1128,7 +1170,7 @@ fn library_screen(ui: &mut Ui, st: &mut UiState, nav: &mut Nav, area: Rect) -> O
     let th = cw * 9.0 / 16.0;
     let ch = th + 58.0;
     let old_clip = ui.clip_rect();
-    ui.set_clip_rect(area);
+    ui.set_clip_rect(view);
     let wheel = resp_scroll(ui, area);
     let rows_n = st.clips.len().div_ceil(cols);
     let max_scroll = (rows_n as f32 * (ch + gap) - area.height()).max(0.0);
@@ -1152,7 +1194,7 @@ fn library_screen(ui: &mut Ui, st: &mut UiState, nav: &mut Nav, area: Rect) -> O
         if cr.max.y < area.min.y - 10.0 || cr.min.y > area.max.y + 10.0 {
             continue;
         }
-        let vis = cr.intersect(area);
+        let vis = cr.intersect(view);
         let resp = ui.interact(vis, id, Sense::click());
         // Hover by position, so the delete button on top doesn't make the card flicker.
         let over = hover.is_some_and(|p| vis.contains(p)) && ui.is_enabled();
@@ -1170,9 +1212,8 @@ fn library_screen(ui: &mut Ui, st: &mut UiState, nav: &mut Nav, area: Rect) -> O
                 let v = (1.0 - ta / (16.0 / 9.0)) / 2.0;
                 (0.0, v, 1.0, 1.0 - v)
             };
-            let mut mesh = egui::Mesh::with_texture(egui::TextureId::User(tex));
-            mesh.add_rect_with_uv(tr, Rect::from_min_max(pos2(u0, v0), pos2(u1, v1)), Color32::WHITE);
-            ui.painter().with_clip_rect(tr.intersect(area)).add(mesh);
+            let img = egui::epaint::RectShape::filled(tr, THUMB_CORNERS, Color32::WHITE).with_texture(egui::TextureId::User(tex), Rect::from_min_max(pos2(u0, v0), pos2(u1, v1)));
+            ui.painter().with_clip_rect(view).add(img);
         } else {
             ui.painter().rect_filled(tr, CornerRadius { nw: 16, ne: 16, sw: 0, se: 0 }, Color32::from_rgb(28, 30, 34));
             ui.painter().text(tr.center(), Align2::CENTER_CENTER, icon::VIDEO, icons(30.0), TEXT_OFF);
@@ -1190,6 +1231,10 @@ fn library_screen(ui: &mut Ui, st: &mut UiState, nav: &mut Nav, area: Rect) -> O
         ui.painter().with_clip_rect(vis).text(pos2(cr.min.x + 14.0, tr.max.y + 40.0), Align2::LEFT_CENTER, format!("{date}  {time}  ·  {}", fmt_bytes(clip.bytes)), font(13.0), TEXT_DIM);
         let armed = st.delete_armed.as_ref().map(|(p, t)| p == &clip.path && t.elapsed().as_secs_f32() < 3.0).unwrap_or(false);
         let mut on_del = false;
+        let shade = ui.ctx().animate_bool_with_time(id.with("delshade"), armed, 0.18);
+        if shade > 0.0 {
+            ui.painter().with_clip_rect(view).rect_filled(tr, THUMB_CORNERS, Color32::from_black_alpha((200.0 * shade) as u8));
+        }
         if hot || armed {
             // Delete control on the card.
             let del = Rect::from_min_size(pos2(tr.max.x - 42.0, tr.min.y + 10.0), vec2(32.0, 32.0));
@@ -1203,10 +1248,6 @@ fn library_screen(ui: &mut Ui, st: &mut UiState, nav: &mut Nav, area: Rect) -> O
         }
         if resp.clicked() && !on_del {
             play = Some(clip.clone());
-        }
-        let shade = ui.ctx().animate_bool_with_time(id.with("delshade"), armed, 0.18);
-        if shade > 0.0 {
-            ui.painter().with_clip_rect(vis).rect_filled(tr, CornerRadius::same(12), Color32::from_black_alpha((200.0 * shade) as u8));
         }
         if armed {
             ui.painter().text(tr.center(), Align2::CENTER_CENTER, "Press again to delete", bold(15.0), TEXT);
@@ -1334,9 +1375,37 @@ fn player_screen(ui: &mut Ui, st: &mut UiState, nav: &mut Nav, area: Rect) -> Op
     if button(ui, nav, Id::unique("mute"), mute, Some(if pv.muted { icon::MUTE } else { icon::AUDIO }), "", false, true) {
         st.actions.push(Action::ToggleMute);
     }
+    // Volume, remembered between clips.
+    let vbar = Rect::from_min_max(pos2(mute.min.x - 112.0, cy - 22.0), pos2(mute.min.x - 8.0, cy + 22.0));
+    let vid = Id::unique("vol");
+    let vresp = ui.interact(vbar, vid, Sense::click_and_drag());
+    let (vfocus, _) = nav.item(vid, vbar, Kind::Adjust);
+    let vtrack = Rect::from_min_max(pos2(vbar.min.x, cy - 3.0), pos2(vbar.max.x, cy + 3.0));
+    let vol = if pv.muted { 0.0 } else { st.settings.player_volume };
+    ui.painter().rect_filled(vtrack, CornerRadius::same(3), PANEL_HI);
+    ui.painter().rect_filled(Rect::from_min_max(vtrack.min, pos2(vtrack.min.x + vtrack.width() * vol, vtrack.max.y)), CornerRadius::same(3), TEXT);
+    let vk = if vresp.hovered() || vresp.dragged() || vfocus { 8.0 } else { 6.0 };
+    ui.painter().circle_filled(pos2(vtrack.min.x + vtrack.width() * vol, cy), vk, Color32::WHITE);
+    ring(ui, nav, vtrack.expand(10.0), vfocus, 10.0);
+    let mut nv = None;
+    if let Some(pos) = vresp.interact_pointer_pos() {
+        if vresp.dragged() || vresp.clicked() {
+            nv = Some(((pos.x - vtrack.min.x) / vtrack.width()).clamp(0.0, 1.0));
+        }
+    }
+    if vfocus && nav.adjust != 0 {
+        nv = Some((st.settings.player_volume + nav.adjust as f32 * 0.05).clamp(0.0, 1.0));
+    }
+    if let Some(v) = nv {
+        st.settings.player_volume = v;
+        st.actions.push(Action::Volume(v));
+    }
+    if vresp.drag_stopped() || vresp.clicked() || (vfocus && nav.adjust != 0) {
+        st.actions.push(Action::ApplySettings);
+    }
     let time = format!("{} / {}", fmt_duration(pv.time), fmt_duration(pv.duration));
     let time_w = galley_w(ui, &time, bold(15.0));
-    let bar = Rect::from_min_max(pos2(pp.max.x + 20.0, cy - 22.0), pos2(mute.min.x - time_w - 34.0, cy + 22.0));
+    let bar = Rect::from_min_max(pos2(pp.max.x + 20.0, cy - 22.0), pos2(vbar.min.x - time_w - 34.0, cy + 22.0));
     let id = Id::unique("scrub");
     let resp = ui.interact(bar, id, Sense::click_and_drag());
     let (focused, _) = nav.item(id, bar, Kind::Adjust);

@@ -69,14 +69,14 @@ pub fn data_dir() -> PathBuf {
 
 static LOG: OnceLock<Mutex<Option<File>>> = OnceLock::new();
 
-pub fn init_log() {
+/// Starts the log `<name>.log`, keeping the previous one as `<name>.prev.log`.
+pub fn init_log(name: &str) {
     let dir = data_dir().join("logs");
     let _ = std::fs::create_dir_all(&dir);
-    let path = dir.join("instant-replay.log");
-    // Keep one previous log.
+    let path = dir.join(format!("{name}.log"));
     if let Ok(meta) = std::fs::metadata(&path) {
         if meta.len() > 0 {
-            let _ = std::fs::rename(&path, dir.join("instant-replay.prev.log"));
+            let _ = std::fs::rename(&path, dir.join(format!("{name}.prev.log")));
         }
     }
     let f = OpenOptions::new().create(true).write(true).truncate(true).open(&path).ok();

@@ -1,6 +1,6 @@
 //! Controller and keyboard focus navigation for the overlay.
 
-use egui::{Id, Pos2, Rect};
+use egui::{Id, Rect};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Dir {
@@ -26,7 +26,6 @@ pub struct NavInput {
     pub alt: bool, // X / Delete
     pub alt2: bool, // Y
     pub menu: bool, // Menu / Start
-    pub trigger: f32, // RT - LT, -1..1 (held)
 }
 
 pub struct Nav {
@@ -138,10 +137,6 @@ impl Nav {
         self.items.get(i).map(|x| x.0)
     }
 
-    pub fn is_focused(&self, id: Id) -> bool {
-        self.focus == Some(id)
-    }
-
     pub fn set_focus(&mut self, id: Id) {
         self.focus = Some(id);
     }
@@ -160,10 +155,5 @@ impl Nav {
 
     pub fn mouse_used(&mut self) {
         self.keyboard_mode = false;
-    }
-
-    #[allow(dead_code)]
-    pub fn center_of(&self, id: Id) -> Option<Pos2> {
-        self.prev.iter().find(|i| i.0 == id).map(|i| i.1.center())
     }
 }

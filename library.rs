@@ -35,12 +35,14 @@ pub fn scan(dir: &str) -> Vec<Clip> {
             if path.extension().map(|x| x.eq_ignore_ascii_case("mp4")).unwrap_or(false) {
                 let meta = e.metadata().ok();
                 let game = path.parent().and_then(|p| p.file_name()).map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+                let modified = meta.as_ref().and_then(|m| m.modified().ok()).unwrap_or(SystemTime::UNIX_EPOCH);
+                let bytes = meta.map(|m| m.len()).unwrap_or(0);
                 v.push(Clip {
                     name: path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(),
                     game,
-                    modified: meta.as_ref().and_then(|m| m.modified().ok()).unwrap_or(SystemTime::UNIX_EPOCH),
-                    bytes: meta.map(|m| m.len()).unwrap_or(0),
-                    secs: mp4_duration(&path).unwrap_or(0.0),
+                    modified,
+                    bytes,
+                    secs: cached_duration(&path, bytes, modified),
                     path,
                 });
             }
@@ -49,6 +51,21 @@ pub fn scan(dir: &str) -> Vec<Clip> {
     walk(Path::new(dir), 0, &mut v);
     v.sort_by(|a, b| b.modified.cmp(&a.modified));
     v
+}
+
+thread_local! {
+    /// Clip durations by path, valid while size and modification time match: reopening the library
+    /// does not read every file again.
+    static DURATIONS: std::cell::RefCell<std::collections::HashMap<PathBuf, (u64, SystemTime, f64)>> = Default::default();
+}
+
+fn cached_duration(p: &Path, bytes: u64, modified: SystemTime) -> f64 {
+    if let Some(d) = DURATIONS.with(|c| c.borrow().get(p).filter(|e| e.0 == bytes && e.1 == modified).map(|e| e.2)) {
+        return d;
+    }
+    let d = mp4_duration(p).unwrap_or(0.0);
+    DURATIONS.with(|c| c.borrow_mut().insert(p.to_path_buf(), (bytes, modified, d)));
+    d
 }
 
 /// Duration from the mvhd box near the start of the file (fast-start files only; others: None).

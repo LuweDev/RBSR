@@ -1,6 +1,5 @@
 #![windows_subsystem = "windows"]
 // SPDX-License-Identifier: GPL-3.0-or-later
-#![allow(dead_code)]
 
 #[macro_use]
 mod util;
@@ -49,7 +48,6 @@ const WM_APP_TRAY: u32 = WM_APP + 1;
 const WM_APP_SHOW: u32 = WM_APP + 2;
 pub const WM_APP_PAD: u32 = WM_APP + 3;
 pub const WM_APP_PADCMD: u32 = WM_APP + 4;
-pub const WM_APP_TRIGGER: u32 = WM_APP + 5;
 pub const WM_APP_PADCONN: u32 = WM_APP + 6;
 const MAIN_CLASS: PCWSTR = w!("InstantReplayMain");
 const HK_SAVE: i32 = 1;
@@ -61,6 +59,7 @@ const ID_SAVE: u32 = 2;
 const ID_PAUSE: u32 = 3;
 const ID_FOLDER: u32 = 4;
 const ID_QUIT: u32 = 5;
+const NIN_KEYSELECT_U32: u32 = NIN_SELECT | 1; // NIN_KEYSELECT (not exported as a constant here)
 
 struct App {
     hwnd: HWND,
@@ -97,10 +96,13 @@ pub fn release_instance_lock() {
 }
 
 fn main() {
-    util::init_log();
-    log!("Instant Replay {} starting", env!("CARGO_PKG_VERSION"));
     let args: Vec<String> = std::env::args().collect();
     let tray_only = args.iter().any(|a| a == "--tray");
+    // Command line tools log to their own file: the running app's log must survive them.
+    if args.iter().any(|a| a == "--verify" || a == "--check-update" || a == "--selftest") {
+        util::init_log("instant-replay-tools");
+        log!("Instant Replay {} {:?}", env!("CARGO_PKG_VERSION"), &args[1..]);
+    }
     if let Some(i) = args.iter().position(|a| a == "--verify") {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -129,6 +131,9 @@ fn main() {
             }
             return;
         }
+        // Only the copy that runs starts a log (a second launch used to wipe the running copy's log).
+        util::init_log("instant-replay");
+        log!("Instant Replay {} starting", env!("CARGO_PKG_VERSION"));
         let first_run = !util::data_dir().join("settings.json").exists();
         let settings = Settings::load();
         updater::cleanup();
@@ -254,7 +259,8 @@ impl App {
         match act {
             Action::Close => self.close_overlay(),
             Action::Save(secs) => {
-                self.engine.send(Cmd::Save { secs, end_qpc: self.opened_qpc });
+                let end_qpc = if self.settings.pause_while_overlay { self.opened_qpc } else { qpc_now() };
+                self.engine.send(Cmd::Save { secs, end_qpc });
                 self.settings.last_duration_secs = secs.round() as u32;
                 self.settings.save();
                 self.close_overlay();
@@ -289,10 +295,11 @@ impl App {
             return;
         }
         self.opened_qpc = qpc_now();
-        let mons = crate::d3d::monitors();
-        let mon = match mons.get(self.settings.monitor as usize) {
-            Some(m) => *m,
-            None => unsafe { MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTONEAREST) },
+        // Games mode: open where the game is (the window in front). Everything mode: on the recorded monitor.
+        let front = unsafe { MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTONEAREST) };
+        let mon = match self.settings.mode {
+            config::CaptureMode::Everything => crate::d3d::monitors().get(self.settings.monitor as usize).copied().unwrap_or(front),
+            config::CaptureMode::Games => front,
         };
         self.engine.send(Cmd::Overlay(true));
         match Overlay::open(mon, &self.settings, self.engine.status(), self.pad.connected()) {
@@ -358,10 +365,7 @@ impl App {
         let mut nid = NOTIFYICONDATAW { cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32, hWnd: self.hwnd, uID: 1, ..Default::default() };
         nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP | NIF_SHOWTIP;
         nid.uCallbackMessage = WM_APP_TRAY;
-        unsafe {
-            let hinst = GetModuleHandleW(None).unwrap_or_default();
-            nid.hIcon = LoadImageW(Some(hinst.into()), PCWSTR(1 as _), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR).map(|h| HICON(h.0)).unwrap_or_default();
-        }
+        nid.hIcon = tray_icon();
         copy_w(&mut nid.szTip, if self.tip.is_empty() { "Instant Replay" } else { &self.tip });
         nid
     }
@@ -419,7 +423,6 @@ impl App {
         for e in self.engine.take_events() {
             match e {
                 Event::Saved { path, secs } => {
-                    log!("saved {} ({:.1} s)", path.display(), secs);
                     if self.settings.feedback_sound {
                         feedback::chime(true);
                     }
@@ -432,7 +435,6 @@ impl App {
                     }
                 }
                 Event::SaveFailed(msg) => {
-                    log!("save failed: {msg}");
                     if self.settings.feedback_sound {
                         feedback::chime(false);
                     }
@@ -443,6 +445,16 @@ impl App {
             }
         }
     }
+}
+
+/// The tray icon, loaded once (every tooltip change and balloon used to load a new copy that was never freed).
+fn tray_icon() -> HICON {
+    static ICON: std::sync::OnceLock<isize> = std::sync::OnceLock::new();
+    let h = *ICON.get_or_init(|| unsafe {
+        let hinst = GetModuleHandleW(None).unwrap_or_default();
+        LoadImageW(Some(hinst.into()), PCWSTR(1 as _), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR).map(|h| h.0 as isize).unwrap_or(0)
+    });
+    HICON(h as *mut _)
 }
 
 fn copy_w(dst: &mut [u16], s: &str) {
@@ -471,6 +483,8 @@ fn tray_menu(hwnd: HWND) {
         let _ = SetForegroundWindow(hwnd);
         let cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, pt.x, pt.y, Some(0), hwnd, None).0 as u32;
         let _ = DestroyMenu(m);
+        // Documented TrackPopupMenu quirk: without this the menu can fail to close when clicking elsewhere next time.
+        let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
         match cmd {
             ID_OPEN => {
                 with_app(|a| a.open_overlay());
@@ -509,10 +523,13 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
             }
             WM_APP_TRAY => {
                 match (l.0 & 0xFFFF) as u32 {
-                    WM_LBUTTONUP | 0x400 | 0x401 => {
+                    // NOTIFYICON_VERSION_4 sends the raw button messages and then NIN_SELECT / WM_CONTEXTMENU for the
+                    // same click: answer only the latter, or a click toggles the overlay twice (open, then shut) and a
+                    // right click shows the menu twice.
+                    NIN_SELECT | NIN_KEYSELECT_U32 => {
                         with_app(|a| a.toggle_overlay());
                     }
-                    WM_RBUTTONUP | WM_CONTEXTMENU => tray_menu(hwnd),
+                    WM_CONTEXTMENU => tray_menu(hwnd),
                     _ => {}
                 }
                 LRESULT(0)
@@ -525,14 +542,6 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 with_app(|a| {
                     if let Some(o) = &mut a.overlay {
                         o.pad(w.0 as u32);
-                    }
-                });
-                LRESULT(0)
-            }
-            WM_APP_TRIGGER => {
-                with_app(|a| {
-                    if let Some(o) = &mut a.overlay {
-                        o.set_trigger(w.0 as i32 as f32 / 1000.0);
                     }
                 });
                 LRESULT(0)

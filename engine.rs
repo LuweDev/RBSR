@@ -13,7 +13,6 @@ use crate::audio::{Audio, AudioConfig, SourceKind, SourceSpec};
 use crate::config::{CaptureMode, CodecPref, EncoderPref, Settings};
 use crate::detect::{self, Verdict, WindowInfo};
 use crate::ring::{Codec, Ring};
-use crate::util::qpc_now;
 use crate::video::{Target, VideoConfig, VideoPipeline};
 
 pub enum Cmd {
@@ -41,13 +40,11 @@ pub struct Status {
     pub ram_used: u64,
     pub ram_limit: u64,
     pub kbps: f64,
-    pub est_minutes: f64,
     pub encoder: String,
     pub codec: String,
     pub size: (u32, u32),
     pub fps: u32,
     pub error: String,
-    pub saving: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -102,6 +99,9 @@ pub fn start(settings: Settings, notify: HWND) -> EngineHandle {
     EngineHandle { tx, status, events, thread }
 }
 
+/// How long a window's GPU use is sampled before deciding it is a game.
+const GPU_SAMPLE: Duration = Duration::from_millis(1500);
+
 #[derive(Clone, PartialEq)]
 struct Want {
     target: Target,
@@ -116,12 +116,16 @@ struct Engine {
     audio: Option<Audio>,
     audio_specs: Vec<SourceSpec>,
     cur: Option<Want>,
+    /// Name of the last thing recorded: a save after the game has closed still goes in its folder.
+    last_name: String,
     status: Arc<Mutex<Status>>,
     events: Arc<Mutex<Vec<Event>>>,
     notify: usize,
     known: HashSet<String>,
     fg: Option<WindowInfo>,
     fg_recheck: Option<Instant>,
+    /// GPU use sample running for the window in front.
+    probe: Option<detect::GpuProbe>,
     overlay_open: bool,
     user_paused: bool,
     saving: Arc<AtomicU32>,
@@ -134,20 +138,22 @@ struct Engine {
 
 impl Engine {
     fn new(s: Settings, status: Arc<Mutex<Status>>, events: Arc<Mutex<Vec<Event>>>, notify: usize) -> Engine {
+        crate::audio::set_mic_gain(s.mic_gain);
         let ring = Arc::new(Ring::new(s.ram_limit_mb));
-        crate::save::clean_parts(&s.save_dir);
         Engine {
             ring,
             video: None,
             audio: None,
             audio_specs: Vec::new(),
             cur: None,
+            last_name: String::new(),
             status,
             events,
             notify,
             known: detect::known_games(),
             fg: None,
             fg_recheck: None,
+            probe: None,
             overlay_open: false,
             user_paused: false,
             saving: Arc::new(AtomicU32::new(0)),
@@ -208,7 +214,6 @@ impl Engine {
             }
             Cmd::Quit => {}
         }
-        self.publish();
     }
 
     fn on_foreground(&mut self, h: HWND) {
@@ -238,9 +243,21 @@ impl Engine {
                         }
                     }
                     if w.is_none() {
-                        match detect::judge(&fg, &self.s.include_apps, &self.s.exclude_apps, &self.known) {
+                        // A finished sample for this window (one for another window is dropped).
+                        let probe = self.probe.take().filter(|p| p.pid == fg.pid);
+                        let gpu = match &probe {
+                            Some(p) if p.started.elapsed() >= GPU_SAMPLE => Some(p.read()),
+                            _ => None,
+                        };
+                        match detect::judge(&fg, &self.s.include_apps, &self.s.exclude_apps, &self.known, gpu) {
                             Verdict::Game => w = Some(Want { target: Target::Window(fg.hwnd), name: detect::display_name(&fg), pid: fg.pid }),
                             Verdict::Maybe => self.fg_recheck = Some(Instant::now() + Duration::from_secs(3)),
+                            Verdict::NeedGpu => {
+                                // Sample in the background and look again when it is due.
+                                self.probe = probe.or_else(|| detect::GpuProbe::start(fg.pid));
+                                let due = self.probe.as_ref().map(|p| p.started + GPU_SAMPLE).unwrap_or_else(|| Instant::now() + Duration::from_secs(3));
+                                self.fg_recheck = Some(due);
+                            }
                             Verdict::NotGame => {}
                         }
                     }
@@ -324,6 +341,7 @@ impl Engine {
         let specs = self.audio_sources(&w);
         self.audio_specs = specs.clone();
         self.audio = Some(Audio::start(AudioConfig { sources: specs, kbps: self.s.audio_kbps }, self.ring.clone()));
+        self.last_name = w.name.clone();
         self.cur = Some(w);
         self.restart_at = None;
     }
@@ -372,6 +390,7 @@ impl Engine {
     }
 
     fn apply_settings(&mut self, ns: Settings) {
+        crate::audio::set_mic_gain(ns.mic_gain);
         let video_changed = ns.fps != self.s.fps
             || ns.resolution != self.s.resolution
             || ns.quality != self.s.quality
@@ -393,7 +412,7 @@ impl Engine {
         } else if audio_changed {
             if let Some(w) = self.cur.clone() {
                 let specs = self.audio_sources(&w);
-                if audio_changed && self.audio.is_some() {
+                if self.audio.is_some() {
                     self.audio = None;
                     self.audio_specs = specs.clone();
                     self.audio = Some(Audio::start(AudioConfig { sources: specs, kbps: self.s.audio_kbps }, self.ring.clone()));
@@ -476,11 +495,16 @@ impl Engine {
 
     fn save(&mut self, secs: f64, end_qpc: i64) {
         let Some(snap) = self.ring.snapshot(end_qpc, secs) else {
+            crate::log!("save: nothing recorded yet");
             self.push_event(Event::SaveFailed("Nothing recorded yet".into()));
             return;
         };
         crate::log!("save: {} video frames (skip {}), audio packets {:?}", snap.video.len(), snap.skip_frames, snap.audio.iter().map(|a| a.len()).collect::<Vec<_>>());
-        let name = self.cur.as_ref().map(|c| c.name.clone()).unwrap_or_else(|| "Clip".into());
+        let name = match &self.cur {
+            Some(c) => c.name.clone(),
+            None if !self.last_name.is_empty() => self.last_name.clone(),
+            None => "Clip".into(),
+        };
         let dir = self.s.save_dir.clone();
         let kbps = self.s.audio_kbps;
         let saving = self.saving.clone();
@@ -533,7 +557,6 @@ impl Engine {
         st.ram_used = rs.bytes_used;
         st.ram_limit = rs.limit_bytes;
         st.kbps = rs.video_kbps;
-        st.saving = self.saving.load(SeqCst);
         st.error = self.last_error.clone();
         if let Some(v) = &self.video {
             st.encoder = v.encoder_name.to_string();
@@ -541,16 +564,5 @@ impl Engine {
             st.size = (v.out_w, v.out_h);
             st.fps = v.fps;
         }
-        // "About N min" for the current preset: measured bitrate if we have one, else the target.
-        let audio_kbps = self.s.audio_kbps as f64 * (1 + self.audio_specs.len().min(4).saturating_sub(if self.audio_specs.len() > 1 { 0 } else { 1 })) as f64;
-        let video_kbps = if rs.video_kbps > 100.0 {
-            rs.video_kbps
-        } else {
-            let (w, h) = if st.size.0 > 0 { st.size } else { self.s.output_size(2560, 1440) };
-            self.s.video_kbps(self.s.codec != CodecPref::H264, w, h) as f64 * 0.8
-        };
-        let total_kbps = video_kbps + audio_kbps + 30.0;
-        st.est_minutes = (self.s.ram_limit_mb as f64 * 1024.0 * 1024.0 * 8.0 / 1000.0) / total_kbps / 60.0 * 0.97;
-        let _ = qpc_now();
     }
 }

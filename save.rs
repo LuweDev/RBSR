@@ -25,18 +25,31 @@ pub fn sanitize_name(s: &str) -> String {
     if out.is_empty() { "Desktop".into() } else { out.chars().take(60).collect() }
 }
 
+/// A free file name for a new clip. Its .part file is created here, so two saves made in the same second
+/// (each on its own thread) can never pick the same name.
 pub fn clip_path(dir: &str, title: &str) -> PathBuf {
     let t = sanitize_name(title);
     let folder = Path::new(dir).join(&t);
     let _ = std::fs::create_dir_all(&folder);
     let base = format!("{t} {}", local_stamp());
-    let mut p = folder.join(format!("{base}.mp4"));
-    let mut n = 2;
-    while p.exists() {
-        p = folder.join(format!("{base} ({n}).mp4"));
+    let mut n = 1;
+    loop {
+        let p = if n == 1 { folder.join(format!("{base}.mp4")) } else { folder.join(format!("{base} ({n}).mp4")) };
         n += 1;
+        if p.exists() {
+            continue;
+        }
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(part_of(&p)) {
+            Ok(_) => return p,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && n < 1000 => continue,
+            // Let the save report the real problem (folder missing, no permission, ...).
+            Err(_) => return p,
+        }
     }
-    p
+}
+
+fn part_of(p: &Path) -> PathBuf {
+    p.with_extension("mp4.part")
 }
 
 pub fn write_clip(snap: &Snapshot, path: &Path, audio_kbps: u32) -> Result<SaveResult, String> {
@@ -45,8 +58,6 @@ pub fn write_clip(snap: &Snapshot, path: &Path, audio_kbps: u32) -> Result<SaveR
     // Video samples.
     let mut samples = Vec::with_capacity(snap.video.len());
     let mut config = Vec::new();
-    let mut sps = None;
-    let mut pps = None;
     // A rebuilt encoder continues the same segment when its settings match; if its stream headers still
     // differ, only the part after the last change can go in one file.
     let mut start = 0usize;
@@ -57,14 +68,10 @@ pub fn write_clip(snap: &Snapshot, path: &Path, audio_kbps: u32) -> Result<SaveR
         }
         let cfg = match snap.params.codec {
             Codec::Av1 => mp4::av1_seq_header(r.data()),
-            Codec::H264 => {
-                let (mut a, mut b) = (None, None);
-                mp4::h264_to_avcc(r.data(), &mut a, &mut b);
-                match (a, b) {
-                    (Some(a), Some(b)) => Some([a, b].concat()),
-                    _ => None,
-                }
-            }
+            Codec::H264 => match mp4::h264_param_sets(r.data()) {
+                (Some(a), Some(b)) => Some([a, b].concat()),
+                _ => None,
+            },
         };
         if let Some(c) = cfg {
             if prev_cfg.as_ref().is_some_and(|p| *p != c) {
@@ -85,6 +92,8 @@ pub fn write_clip(snap: &Snapshot, path: &Path, audio_kbps: u32) -> Result<SaveR
             None => 1,
         })
         .collect();
+    // Only sizes are worked out here; the bytes are converted while the file is written.
+    let (mut sps, mut pps): (Option<&[u8]>, Option<&[u8]>) = (None, None);
     for r in video {
         let d = r.data();
         match snap.params.codec {
@@ -94,19 +103,23 @@ pub fn write_clip(snap: &Snapshot, path: &Path, audio_kbps: u32) -> Result<SaveR
                         config = mp4::av1c(&seq);
                     }
                 }
-                match mp4::av1_strip(d) {
-                    Some(v) => samples.push(Sample { size: v.len() as u32, data: SampleData::Owned(v), key: r.hdr.key }),
-                    None => samples.push(Sample { size: d.len() as u32, data: SampleData::Raw(d), key: r.hdr.key }),
+                match mp4::av1_stripped_len(d) {
+                    Some(n) if n != d.len() => samples.push(Sample { size: n as u32, data: SampleData::Av1(d), key: r.hdr.key }),
+                    _ => samples.push(Sample { size: d.len() as u32, data: SampleData::Raw(d), key: r.hdr.key }),
                 }
             }
             Codec::H264 => {
-                let v = mp4::h264_to_avcc(d, &mut sps, &mut pps);
-                samples.push(Sample { size: v.len() as u32, data: SampleData::Owned(v), key: r.hdr.key });
+                if r.hdr.key {
+                    let (a, b) = mp4::h264_param_sets(d);
+                    sps = a.or(sps);
+                    pps = b.or(pps);
+                }
+                samples.push(Sample { size: mp4::h264_avcc_len(d) as u32, data: SampleData::AnnexB(d), key: r.hdr.key });
             }
         }
     }
     if snap.params.codec == Codec::H264 {
-        match (&sps, &pps) {
+        match (sps, pps) {
             (Some(s), Some(p)) => config = mp4::avcc(s, p),
             _ => return Err("no H.264 parameter sets in the buffer".into()),
         }
@@ -147,15 +160,25 @@ pub fn write_clip(snap: &Snapshot, path: &Path, audio_kbps: u32) -> Result<SaveR
         tracks.push(AudioTrack { name: snap.audio_names.get(ti).cloned().unwrap_or_else(|| format!("Audio {}", ti + 1)), samples: s, skip, delay, enabled: ti == 0 });
     }
 
-    let part = path.with_extension("mp4.part");
-    let f = File::create(&part).map_err(|e| format!("cannot create {}: {e}", part.display()))?;
-    let mut w = BufWriter::with_capacity(4 << 20, f);
-    let bytes = mp4::write(&mut w, &vt, &tracks, audio_kbps * 1000).map_err(|e| format!("write failed: {e}"))?;
-    let f = w.into_inner().map_err(|e| format!("write failed: {e}"))?;
-    f.sync_all().ok();
-    drop(f);
-    std::fs::rename(&part, path).map_err(|e| format!("rename failed: {e}"))?;
-    Ok(SaveResult { path: path.to_path_buf(), secs: shown_frames as f64 / fps as f64, bytes })
+    let part = part_of(path);
+    let written = (|| -> Result<u64, String> {
+        let f = File::create(&part).map_err(|e| format!("cannot create {}: {e}", part.display()))?;
+        let mut w = BufWriter::with_capacity(4 << 20, f);
+        let bytes = mp4::write(&mut w, &vt, &tracks, audio_kbps * 1000).map_err(|e| format!("write failed: {e}"))?;
+        let f = w.into_inner().map_err(|e| format!("write failed: {e}"))?;
+        f.sync_all().ok();
+        drop(f);
+        std::fs::rename(&part, path).map_err(|e| format!("rename failed: {e}"))?;
+        Ok(bytes)
+    })();
+    match written {
+        Ok(bytes) => Ok(SaveResult { path: path.to_path_buf(), secs: shown_frames as f64 / fps as f64, bytes }),
+        Err(e) => {
+            // A disk that filled up mid-save: don't leave the partial file taking space.
+            let _ = std::fs::remove_file(&part);
+            Err(e)
+        }
+    }
 }
 
 /// Removes leftover .part files (a crash during a save) older than a minute.

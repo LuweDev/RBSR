@@ -21,7 +21,8 @@ pub struct Player {
     _manager: IMFDXGIDeviceManager,
     dev: ID3D11Device,
     pub texture: Option<(ID3D11Texture2D, ID3D11ShaderResourceView, u32, u32)>,
-    pub frame_ready: bool,
+    /// Presentation time of the frame in `texture`.
+    shown_pts: Option<i64>,
 }
 
 impl Player {
@@ -45,14 +46,16 @@ impl Player {
             let url = BSTR::from(path.to_string_lossy().as_ref());
             engine.SetSource(&url)?;
             engine.Play()?;
-            Ok(Player { engine, _manager: manager, dev: dev.clone(), texture: None, frame_ready: false })
+            Ok(Player { engine, _manager: manager, dev: dev.clone(), texture: None, shown_pts: None })
         }
     }
 
     /// Copies the current frame into our texture if a new one is due. Returns true if the texture changed.
     pub fn update(&mut self) -> bool {
         unsafe {
-            if self.engine.OnVideoStreamTick().is_err() {
+            let Ok(pts) = self.engine.OnVideoStreamTick() else { return false };
+            // Same frame as last time (paused, or drawn faster than the video's rate): nothing to copy.
+            if self.shown_pts == Some(pts) && self.texture.is_some() {
                 return false;
             }
             let (mut w, mut h) = (0u32, 0u32);
@@ -75,7 +78,7 @@ impl Player {
             let dst = RECT { left: 0, top: 0, right: *w as i32, bottom: *h as i32 };
             let ok = self.engine.TransferVideoFrame(t, None, &dst, None).is_ok();
             if ok {
-                self.frame_ready = true;
+                self.shown_pts = Some(pts);
             }
             ok
         }
@@ -113,6 +116,11 @@ impl Player {
             let _ = self.engine.SetMuted(m);
         }
     }
+    pub fn set_volume(&self, v: f32) {
+        unsafe {
+            let _ = self.engine.SetVolume(v.clamp(0.0, 1.0) as f64);
+        }
+    }
     pub fn muted(&self) -> bool {
         unsafe { self.engine.GetMuted().as_bool() }
     }
@@ -122,6 +130,8 @@ impl Drop for Player {
     fn drop(&mut self) {
         unsafe {
             let _ = self.engine.Shutdown();
+            // Balances the MFStartup in open().
+            let _ = MFShutdown();
         }
     }
 }

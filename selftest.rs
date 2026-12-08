@@ -27,6 +27,7 @@ pub fn run(secs: u32, dir: &str, extra: &[String]) -> bool {
             "native" => s.resolution = crate::config::Resolution::Native,
             "1080" => s.resolution = crate::config::Resolution::P1080,
             "alldesk" => s.all_desktop_audio = true,
+            "nomic" => s.mic_device = String::new(),
             _ => {}
         }
     }
@@ -91,6 +92,7 @@ pub fn verify(path: &std::path::Path) -> bool {
             log!("selftest: container duration {:.3}s", d as f64 / 1e7);
         }
         // Streams.
+        let mut audio_idx = Vec::new();
         let mut i = 0u32;
         loop {
             let Ok(mt) = r.GetNativeMediaType(i, 0) else { break };
@@ -98,7 +100,11 @@ pub fn verify(path: &std::path::Path) -> bool {
             let sub = mt.GetGUID(&MF_MT_SUBTYPE).unwrap_or_default();
             let kind = if major == MFMediaType_Video { "video" } else if major == MFMediaType_Audio { "audio" } else { "other" };
             let sel = r.GetStreamSelection(i).map(|b| b.as_bool()).unwrap_or(false);
-            log!("selftest: stream {i} {kind} subtype {sub:?} selected={sel}");
+            let nm = r.GetPresentationAttribute(i, &MF_SD_STREAM_NAME).ok().map(|pv| { let p = pv.Anonymous.Anonymous.Anonymous.pwszVal; if p.is_null() { String::new() } else { p.to_string().unwrap_or_default() } }).unwrap_or_default();
+            log!("selftest: stream {i} {kind} '{nm}' subtype {sub:?} selected={sel}");
+            if kind == "audio" {
+                audio_idx.push(i);
+            }
             i += 1;
         }
         // Decode video to NV12 and count frames; also count audio samples on the first audio stream.
@@ -136,43 +142,47 @@ pub fn verify(path: &std::path::Path) -> bool {
             }
         }
         log!("selftest: decoded {frames} video frames, first ts {:.3}s, last {:.3}s, errors {errors}", first as f64 / 1e7, last as f64 / 1e7);
-        let Ok(r) = MFCreateSourceReaderFromURL(&url, attrs.as_ref()) else { return false };
-        let _ = r.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false);
-        let _ = r.SetStreamSelection(MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32, true);
-        let pcm = MFCreateMediaType().unwrap();
-        let _ = pcm.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio);
-        let _ = pcm.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_Float);
-        if let Err(e) = r.SetCurrentMediaType(MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32, None, &pcm) {
-            log!("selftest: no AAC decoder: {e}");
-        }
-        let (mut asamples, mut alast, mut peak) = (0u32, 0i64, 0f32);
-        loop {
-            let mut flags = 0u32;
-            let mut ts = 0i64;
-            let mut sample = None;
-            if r.ReadSample(MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32, 0, None, Some(&mut flags), Some(&mut ts), Some(&mut sample)).is_err() {
-                break;
+        for &ai in &audio_idx {
+            let Ok(r) = MFCreateSourceReaderFromURL(&url, attrs.as_ref()) else { return false };
+            let _ = r.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false);
+            let _ = r.SetStreamSelection(ai, true);
+            let pcm = MFCreateMediaType().unwrap();
+            let _ = pcm.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio);
+            let _ = pcm.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_Float);
+            if let Err(e) = r.SetCurrentMediaType(ai, None, &pcm) {
+                log!("selftest: no AAC decoder: {e}");
             }
-            if flags & (MF_SOURCE_READERF_ENDOFSTREAM.0 | MF_SOURCE_READERF_ERROR.0) as u32 != 0 {
-                break;
-            }
-            if let Some(smp) = sample {
-                asamples += 1;
-                alast = ts;
-                if let Ok(buf) = smp.ConvertToContiguousBuffer() {
-                    let mut ptr = std::ptr::null_mut();
-                    let mut len = 0u32;
-                    if buf.Lock(&mut ptr, None, Some(&mut len)).is_ok() {
-                        let f = std::slice::from_raw_parts(ptr as *const f32, len as usize / 4);
-                        for v in f {
-                            peak = peak.max(v.abs());
+            let (mut asamples, mut alast, mut peak, mut sq, mut cnt) = (0u32, 0i64, 0f32, 0f64, 0f64);
+            loop {
+                let mut flags = 0u32;
+                let mut ts = 0i64;
+                let mut sample = None;
+                if r.ReadSample(ai, 0, None, Some(&mut flags), Some(&mut ts), Some(&mut sample)).is_err() {
+                    break;
+                }
+                if flags & (MF_SOURCE_READERF_ENDOFSTREAM.0 | MF_SOURCE_READERF_ERROR.0) as u32 != 0 {
+                    break;
+                }
+                if let Some(smp) = sample {
+                    asamples += 1;
+                    alast = ts;
+                    if let Ok(buf) = smp.ConvertToContiguousBuffer() {
+                        let mut ptr = std::ptr::null_mut();
+                        let mut len = 0u32;
+                        if buf.Lock(&mut ptr, None, Some(&mut len)).is_ok() {
+                            let f = std::slice::from_raw_parts(ptr as *const f32, len as usize / 4);
+                            for v in f {
+                                peak = peak.max(v.abs());
+                                sq += (*v as f64) * (*v as f64);
+                                cnt += 1.0;
+                            }
+                            let _ = buf.Unlock();
                         }
-                        let _ = buf.Unlock();
                     }
                 }
             }
+            log!("selftest: audio track {ai}: samples {asamples}, last ts {:.3}s, peak {:.3}, rms {:.4}", alast as f64 / 1e7, peak, (sq / cnt.max(1.0)).sqrt());
         }
-        log!("selftest: audio samples {asamples}, last ts {:.3}s, peak {:.3}", alast as f64 / 1e7, peak);
         frames > 10 && errors == 0
     }
 }

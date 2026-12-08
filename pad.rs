@@ -93,7 +93,6 @@ fn run(sh: Arc<Shared>, hwnd: usize) {
     let mut hold_fired = false;
     let mut last_tap: Option<Instant> = None;
     let mut rep: Option<(u32, Instant, Instant)> = None; // dir code, next repeat, first press
-    let mut last_trigger = 0.0f32;
     let mut was_connected = false;
     let mut swallow_until_release = 0u32;
 
@@ -194,18 +193,8 @@ fn run(sh: Arc<Shared>, hwnd: usize) {
                     }
                 }
             }
-            let t = s.rt - s.lt;
-            let t = if t.abs() < 0.08 { 0.0 } else { t };
-            if (t - last_trigger).abs() > 0.03 || (t == 0.0 && last_trigger != 0.0) {
-                last_trigger = t;
-                post(hwnd, crate::WM_APP_TRIGGER, (t * 1000.0) as i32 as usize, 0);
-            }
         } else {
             rep = None;
-            if last_trigger != 0.0 {
-                last_trigger = 0.0;
-                post(hwnd, crate::WM_APP_TRIGGER, 0, 0);
-            }
         }
         prev = b;
         let wait = if open { 8 } else if connected || share_at.is_some() { 25 } else { 250 };

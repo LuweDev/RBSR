@@ -92,7 +92,9 @@ struct Inner {
     lock_warned: bool,
     segments: VecDeque<(u32, VideoParams)>,
     cur_seg: u32,
-    video_count: usize,
+    /// Video frames held from the current segment: what a save can actually cover (a clip never spans two
+    /// segments, so frames recorded before a settings change don't count).
+    seg_frames: usize,
     audio_tracks: Vec<String>,
     /// (pts, bytes) of recent video packets for the bitrate estimate.
     recent: VecDeque<(i64, u32)>,
@@ -132,7 +134,6 @@ pub struct Stats {
     pub bytes_used: u64,
     pub limit_bytes: u64,
     pub video_kbps: f64,
-    pub fps: u32,
 }
 
 impl Ring {
@@ -149,7 +150,7 @@ impl Ring {
                 lock_warned: false,
                 segments: VecDeque::new(),
                 cur_seg: 0,
-                video_count: 0,
+                seg_frames: 0,
                 audio_tracks: Vec::new(),
                 recent: VecDeque::new(),
                 recent_bytes: 0,
@@ -187,10 +188,9 @@ impl Ring {
             }
         }
         g.cur_seg += 1;
+        g.seg_frames = 0;
         let id = g.cur_seg;
         g.segments.push_back((id, p));
-        g.recent.clear();
-        g.recent_bytes = 0;
         id
     }
 
@@ -241,7 +241,9 @@ impl Ring {
         g.used = (off + need + 15) & !15;
         g.entries.push_back(Entry { hdr, chunk: seq, off: off as u32 });
         if hdr.stream == STREAM_VIDEO {
-            g.video_count += 1;
+            if hdr.seg == g.cur_seg {
+                g.seg_frames += 1;
+            }
             g.recent.push_back((hdr.pts, hdr.size));
             g.recent_bytes += hdr.size as u64;
             let horizon = hdr.pts - crate::util::secs_to_qpc(20.0);
@@ -266,24 +268,11 @@ impl Ring {
             }
         }
         Stats {
-            buffered_secs: g.video_count as f64 / fps as f64,
+            buffered_secs: g.seg_frames as f64 / fps as f64,
             bytes_used: (g.chunks.len().saturating_sub(1) * CHUNK_SIZE + g.used) as u64,
             limit_bytes: (g.limit_chunks * CHUNK_SIZE) as u64,
             video_kbps: kbps,
-            fps,
         }
-    }
-
-    pub fn clear(&self) {
-        let mut g = self.inner.lock().unwrap();
-        g.entries.clear();
-        g.chunks.clear();
-        g.spare.clear();
-        g.video_count = 0;
-        g.used = 0;
-        g.recent.clear();
-        g.recent_bytes = 0;
-        g.segments.retain(|_| false);
     }
 
     /// Collects the records for "the last `secs` seconds of recorded video, ending at `end_qpc`".
@@ -380,11 +369,6 @@ impl Ring {
         }
         Some(Snapshot { params, video, skip_frames: skip, audio, audio_names: g.audio_tracks.clone() })
     }
-
-    pub fn latest_video_pts(&self) -> Option<i64> {
-        let g = self.inner.lock().unwrap();
-        g.entries.iter().rev().find(|e| e.hdr.stream == STREAM_VIDEO).map(|e| e.hdr.pts)
-    }
 }
 
 fn evict_oldest(g: &mut Inner) {
@@ -393,8 +377,8 @@ fn evict_oldest(g: &mut Inner) {
             if e.chunk != seq {
                 break;
             }
-            if e.hdr.stream == STREAM_VIDEO {
-                g.video_count -= 1;
+            if e.hdr.stream == STREAM_VIDEO && e.hdr.seg == g.cur_seg {
+                g.seg_frames = g.seg_frames.saturating_sub(1);
             }
             g.entries.pop_front();
         }

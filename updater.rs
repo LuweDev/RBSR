@@ -5,7 +5,6 @@ use std::sync::Mutex;
 use windows::Win32::Networking::WinHttp::*;
 use windows::core::*;
 
-
 pub const REPO: &str = "LuweDev/RBSR";
 
 #[derive(Clone, Debug, PartialEq)]
@@ -54,8 +53,15 @@ pub fn check(install: bool) {
 pub fn install() {
     let State::Available { url, .. } = state() else { return };
     set(State::Installing);
-    std::thread::spawn(move || {
-        if let Err(e) = download_and_swap(&url) {
+    std::thread::spawn(move || match download_and_swap(&url) {
+        Ok(()) => {}
+        Err(e) if e == SAME_EXE => {
+            // A release whose exe is this one under a higher tag: installing it would restart into the
+            // same check forever.
+            crate::log!("update: the release exe is identical to this one, nothing to install");
+            set(State::UpToDate);
+        }
+        Err(e) => {
             crate::log!("update failed: {e}");
             set(State::Failed("Update failed".into()));
         }
@@ -107,12 +113,17 @@ fn newer(a: &str, b: &str) -> bool {
     parse(a) > parse(b)
 }
 
+const SAME_EXE: &str = "same exe";
+
 fn download_and_swap(url: &str) -> std::result::Result<(), String> {
     let data = get(url)?;
     if data.len() < 100_000 || &data[..2] != b"MZ" {
         return Err("download is not an exe".into());
     }
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    if std::fs::read(&exe).is_ok_and(|cur| cur == data) {
+        return Err(SAME_EXE.into());
+    }
     let new = exe.with_extension("new.exe");
     let old = exe.with_extension("old.exe");
     std::fs::write(&new, &data).map_err(|e| e.to_string())?;
@@ -135,7 +146,7 @@ fn get(url: &str) -> std::result::Result<Vec<u8>, String> {
     let rest = url.strip_prefix("https://").ok_or("https only")?;
     let (host, path) = rest.split_once('/').map(|(h, p)| (h, format!("/{p}"))).unwrap_or((rest, "/".into()));
     unsafe {
-        let ses = WinHttpOpen(w!("RBG-Recorder"), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, PCWSTR::null(), PCWSTR::null(), 0);
+        let ses = WinHttpOpen(w!("RBSR-Updater"), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, PCWSTR::null(), PCWSTR::null(), 0);
         if ses.is_null() {
             return Err("WinHttpOpen failed".into());
         }

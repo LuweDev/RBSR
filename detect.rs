@@ -20,13 +20,12 @@ pub struct WindowInfo {
     pub exe: String,
     pub title: String,
     pub covers_monitor: bool,
-    pub minimized: bool,
 }
 unsafe impl Send for WindowInfo {}
 
 const SHELL: &[&str] = &[
     "explorer.exe", "searchhost.exe", "startmenuexperiencehost.exe", "shellexperiencehost.exe", "applicationframehost.exe",
-    "textinputhost.exe", "lockapp.exe", "instantreplay.exe", "systemsettings.exe", "taskmgr.exe", "dwm.exe",
+    "textinputhost.exe", "lockapp.exe", "rbsr.exe", "systemsettings.exe", "taskmgr.exe", "dwm.exe",
     "windowsterminal.exe", "openconsole.exe", "conhost.exe", "msedge.exe", "chrome.exe", "firefox.exe", "brave.exe", "opera.exe",
     "vlc.exe", "mpc-hc64.exe", "mpv.exe", "code.exe", "devenv.exe", "obs64.exe", "discord.exe", "steamwebhelper.exe",
     "nvidia overlay.exe", "nvidia app.exe", "gamebar.exe", "xboxgamebarwidgets.exe", "powerpnt.exe", "video.ui.exe", "photos.exe",
@@ -61,13 +60,12 @@ pub fn window_info(hwnd: HWND) -> Option<WindowInfo> {
         let mut t = [0u16; 256];
         let n = GetWindowTextW(hwnd, &mut t);
         let title = String::from_utf16_lossy(&t[..n.max(0) as usize]);
-        let minimized = IsIconic(hwnd).as_bool();
         let mut r = RECT::default();
         let _ = GetWindowRect(hwnd, &mut r);
         let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
         let mr = crate::d3d::monitor_rect(mon);
         let covers = r.left <= mr.left && r.top <= mr.top && r.right >= mr.right && r.bottom >= mr.bottom;
-        Some(WindowInfo { hwnd, pid, exe: exe_name(&path), exe_path: path, title, covers_monitor: covers, minimized })
+        Some(WindowInfo { hwnd, pid, exe: exe_name(&path), exe_path: path, title, covers_monitor: covers })
     }
 }
 
@@ -124,26 +122,45 @@ pub fn known_games() -> HashSet<String> {
     set
 }
 
-/// Per-process 3D engine utilisation (percent, summed over engines), sampled over `ms`.
-pub fn gpu_3d_usage(pid: u32, ms: u32) -> f64 {
-    unsafe {
-        let mut q = PDH_HQUERY::default();
-        if PdhOpenQueryW(None, 0, &mut q) != 0 {
-            return 0.0;
+/// Per-process 3D engine utilisation, measured between `start` and `read` without blocking in between (the
+/// engine thread keeps handling saves and commands while the sample period runs).
+pub struct GpuProbe {
+    q: PDH_HQUERY,
+    c: PDH_HCOUNTER,
+    pub pid: u32,
+    pub started: std::time::Instant,
+}
+unsafe impl Send for GpuProbe {}
+
+impl GpuProbe {
+    pub fn start(pid: u32) -> Option<GpuProbe> {
+        unsafe {
+            let mut q = PDH_HQUERY::default();
+            if PdhOpenQueryW(None, 0, &mut q) != 0 {
+                return None;
+            }
+            let path = wide(&format!("\\GPU Engine(pid_{pid}_*engtype_3D)\\Utilization Percentage"));
+            let mut c = PDH_HCOUNTER::default();
+            if PdhAddEnglishCounterW(q, PCWSTR(path.as_ptr()), 0, &mut c) != 0 {
+                let _ = PdhCloseQuery(q);
+                return None;
+            }
+            let _ = PdhCollectQueryData(q);
+            Some(GpuProbe { q, c, pid, started: std::time::Instant::now() })
         }
-        let path = wide(&format!("\\GPU Engine(pid_{pid}_*engtype_3D)\\Utilization Percentage"));
-        let mut c = PDH_HCOUNTER::default();
+    }
+
+    /// Percent, summed over the process's 3D engines, since `start`.
+    pub fn read(&self) -> f64 {
         let mut total = 0.0;
-        if PdhAddEnglishCounterW(q, PCWSTR(path.as_ptr()), 0, &mut c) == 0 {
-            let _ = PdhCollectQueryData(q);
-            std::thread::sleep(std::time::Duration::from_millis(ms as u64));
-            let _ = PdhCollectQueryData(q);
+        unsafe {
+            let _ = PdhCollectQueryData(self.q);
             let mut size = 0u32;
             let mut count = 0u32;
-            let _ = PdhGetFormattedCounterArrayW(c, PDH_FMT_DOUBLE, &mut size, &mut count, None);
+            let _ = PdhGetFormattedCounterArrayW(self.c, PDH_FMT_DOUBLE, &mut size, &mut count, None);
             if size > 0 {
                 let mut buf = vec![0u8; size as usize];
-                if PdhGetFormattedCounterArrayW(c, PDH_FMT_DOUBLE, &mut size, &mut count, Some(buf.as_mut_ptr() as *mut PDH_FMT_COUNTERVALUE_ITEM_W)) == 0 {
+                if PdhGetFormattedCounterArrayW(self.c, PDH_FMT_DOUBLE, &mut size, &mut count, Some(buf.as_mut_ptr() as *mut PDH_FMT_COUNTERVALUE_ITEM_W)) == 0 {
                     let items = std::slice::from_raw_parts(buf.as_ptr() as *const PDH_FMT_COUNTERVALUE_ITEM_W, count as usize);
                     for it in items {
                         total += it.FmtValue.Anonymous.doubleValue;
@@ -151,8 +168,15 @@ pub fn gpu_3d_usage(pid: u32, ms: u32) -> f64 {
                 }
             }
         }
-        let _ = PdhCloseQuery(q);
         total
+    }
+}
+
+impl Drop for GpuProbe {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = PdhCloseQuery(self.q);
+        }
     }
 }
 
@@ -161,9 +185,12 @@ pub enum Verdict {
     NotGame,
     /// Could become a game (e.g. still starting up, not yet fullscreen): look again later.
     Maybe,
+    /// Fullscreen and unknown: decided by its GPU use, which needs a sample over a second or so.
+    NeedGpu,
 }
 
-pub fn judge(w: &WindowInfo, include: &[String], exclude: &[String], known: &HashSet<String>) -> Verdict {
+/// `gpu` is the window's measured 3D use, once there is a sample.
+pub fn judge(w: &WindowInfo, include: &[String], exclude: &[String], known: &HashSet<String>, gpu: Option<f64>) -> Verdict {
     if w.exe.is_empty() || list_has(exclude, &w.exe) {
         return Verdict::NotGame;
     }
@@ -173,8 +200,7 @@ pub fn judge(w: &WindowInfo, include: &[String], exclude: &[String], known: &Has
     if is_shell(&w.exe) {
         return Verdict::NotGame;
     }
-    let path = w.exe_path.to_ascii_lowercase();
-    if path.starts_with("c:\\windows\\") {
+    if in_windows_dir(&w.exe_path) {
         return Verdict::NotGame;
     }
     if !w.covers_monitor {
@@ -183,7 +209,22 @@ pub fn judge(w: &WindowInfo, include: &[String], exclude: &[String], known: &Has
     if known.contains(&w.exe.to_ascii_lowercase()) {
         return Verdict::Game;
     }
-    if gpu_3d_usage(w.pid, 1500) >= 3.0 { Verdict::Game } else { Verdict::Maybe }
+    match gpu {
+        None => Verdict::NeedGpu,
+        Some(g) if g >= 3.0 => Verdict::Game,
+        Some(_) => Verdict::Maybe,
+    }
+}
+
+/// Programs that ship with Windows (wherever it is installed) are never games.
+fn in_windows_dir(path: &str) -> bool {
+    use std::sync::OnceLock;
+    static WIN: OnceLock<String> = OnceLock::new();
+    let win = WIN.get_or_init(|| {
+        let d = std::env::var("SystemRoot").or_else(|_| std::env::var("WINDIR")).unwrap_or_else(|_| "C:\\Windows".into());
+        format!("{}\\", d.trim_end_matches('\\').to_ascii_lowercase())
+    });
+    path.to_ascii_lowercase().starts_with(win.as_str())
 }
 
 /// PIDs of running processes with this exe name.

@@ -13,7 +13,6 @@ use windows::core::*;
 pub struct Device {
     pub device: ID3D11Device,
     pub context: ID3D11DeviceContext,
-    pub luid: LUID,
     pub vendor: u32,
     pub adapter_name: String,
 }
@@ -55,11 +54,6 @@ pub fn adapter_for_monitor(mon: HMONITOR) -> Result<IDXGIAdapter1> {
     first.ok_or_else(|| Error::new(E_FAIL, "no GPU adapter"))
 }
 
-pub fn adapter_by_luid(luid: LUID) -> Result<IDXGIAdapter1> {
-    let f = factory()?;
-    unsafe { f.EnumAdapterByLuid(luid) }
-}
-
 pub fn create_device(adapter: &IDXGIAdapter1, video: bool) -> Result<Device> {
     let mut flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
     if video {
@@ -90,7 +84,6 @@ pub fn create_device(adapter: &IDXGIAdapter1, video: bool) -> Result<Device> {
         Ok(Device {
             device,
             context,
-            luid: d.AdapterLuid,
             vendor: d.VendorId,
             adapter_name: crate::util::from_wide(&d.Description),
         })

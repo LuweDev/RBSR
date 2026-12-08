@@ -34,18 +34,15 @@ pub struct Sample<'a> {
     pub key: bool,
 }
 
+/// Sample bytes, straight from the replay buffer. Conversions happen while the file is written, one sample at a
+/// time, so a long save never holds a second copy of the clip in memory.
 pub enum SampleData<'a> {
+    /// Written as is.
     Raw(&'a [u8]),
-    Owned(Vec<u8>),
-}
-
-impl SampleData<'_> {
-    fn bytes(&self) -> &[u8] {
-        match self {
-            SampleData::Raw(b) => b,
-            SampleData::Owned(v) => v,
-        }
-    }
+    /// H.264 Annex B, written as length-prefixed NAL units.
+    AnnexB(&'a [u8]),
+    /// AV1 OBUs, written without temporal delimiters and padding.
+    Av1(&'a [u8]),
 }
 
 struct B(Vec<u8>);
@@ -299,7 +296,9 @@ pub fn write<W: Write>(out: &mut W, v: &VideoTrack, audio: &[AudioTrack], audio_
         let mut parts = vec![mvhd];
         let vmhd = full(b"vmhd", 0, 1, &B::new().zeros(8).0);
         parts.push(trak(&layouts[0], MOVIE_TS, b"vide", "Video", vmhd, video_stsd(v), v.width, v.height, true, 0));
-        for (ti, a) in audio.iter().enumerate() {
+        // Media Foundation (Windows players) plays the first audio stream it lists, which is the last audio box,
+        // and ignores the enabled flag; so the mix goes last. Other players follow the enabled flag.
+        for (ti, a) in audio.iter().enumerate().rev() {
             let smhd = full(b"smhd", 0, 0, &B::new().zeros(4).0);
             parts.push(trak(&layouts[ti + 1], MOVIE_TS, b"soun", &a.name, smhd, audio_stsd(audio_bitrate), 0, 0, a.enabled, 1));
         }
@@ -322,49 +321,72 @@ pub fn write<W: Write>(out: &mut W, v: &VideoTrack, audio: &[AudioTrack], audio_
     out.write_all(&1u32.to_be_bytes())?;
     out.write_all(b"mdat")?;
     out.write_all(&(data_len + mdat_hdr).to_be_bytes())?;
+    let mut scratch = Vec::new();
     for &(_, t, i) in &order {
         let s = if t == 0 { &v.samples[i] } else { &audio[t - 1].samples[i] };
-        out.write_all(s.data.bytes())?;
+        let bytes: &[u8] = match s.data {
+            SampleData::Raw(b) => b,
+            SampleData::AnnexB(b) => {
+                scratch.clear();
+                h264_avcc_into(b, &mut scratch);
+                &scratch
+            }
+            SampleData::Av1(b) => {
+                scratch.clear();
+                av1_strip_into(b, &mut scratch);
+                &scratch
+            }
+        };
+        // The offsets in moov were laid out from these sizes: a mismatch would corrupt every later sample.
+        if bytes.len() != s.size as usize {
+            return Err(io::Error::other("sample size changed while writing"));
+        }
+        out.write_all(bytes)?;
     }
     Ok(off)
 }
 
 // ------------------------------------------------------------------------------------------------ bitstreams
 
-/// AV1: OBUs without temporal delimiters / padding (as MP4 requires). Returns None if nothing changes.
-pub fn av1_strip(b: &[u8]) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(b.len());
+/// Calls `keep` with each OBU that belongs in an MP4 sample (everything but temporal delimiters and padding).
+/// None if the data is malformed.
+fn av1_kept(b: &[u8], mut keep: impl FnMut(&[u8])) -> Option<()> {
     let mut p = 0;
-    let mut changed = false;
     while p < b.len() {
         let hdr = b[p];
         let ty = (hdr >> 3) & 15;
-        let ext = hdr & 4 != 0;
-        let has_size = hdr & 2 != 0;
-        let mut q = p + 1 + ext as usize;
-        if !has_size {
-            // Last OBU extends to the end.
-            if ty != 2 && ty != 15 {
-                out.extend_from_slice(&b[p..]);
-            } else {
-                changed = true;
+        let drop = ty == 2 || ty == 15;
+        if hdr & 2 == 0 {
+            // No size field: the OBU runs to the end.
+            if !drop {
+                keep(&b[p..]);
             }
-            break;
+            return Some(());
         }
-        let (len, n) = leb128(&b[q..])?;
+        let mut q = p + 1 + (hdr & 4 != 0) as usize;
+        let (len, n) = leb128(b.get(q..)?)?;
         q += n;
-        let end = q + len as usize;
+        let end = q.checked_add(usize::try_from(len).ok()?)?;
         if end > b.len() {
             return None;
         }
-        if ty == 2 || ty == 15 {
-            changed = true;
-        } else {
-            out.extend_from_slice(&b[p..end]);
+        if !drop {
+            keep(&b[p..end]);
         }
         p = end;
     }
-    if changed { Some(out) } else { None }
+    Some(())
+}
+
+/// Size of an AV1 sample once stripped for MP4; None if malformed.
+pub fn av1_stripped_len(b: &[u8]) -> Option<usize> {
+    let mut n = 0;
+    av1_kept(b, |o| n += o.len())?;
+    Some(n)
+}
+
+fn av1_strip_into(b: &[u8], out: &mut Vec<u8>) {
+    let _ = av1_kept(b, |o| out.extend_from_slice(o));
 }
 
 fn leb128(b: &[u8]) -> Option<(u64, usize)> {
@@ -479,20 +501,25 @@ pub fn av1c(seq: &[u8]) -> Vec<u8> {
     v
 }
 
-/// H.264 Annex B -> 4-byte length prefixed NAL units. Also returns SPS and PPS if present.
-pub fn h264_to_avcc(b: &[u8], sps: &mut Option<Vec<u8>>, pps: &mut Option<Vec<u8>>) -> Vec<u8> {
-    let mut out = Vec::with_capacity(b.len() + 16);
-    let mut nals = Vec::new();
+/// NAL unit ranges in an H.264 Annex B access unit (start codes and trailing zeros removed, empty ones skipped).
+fn h264_nals<'a>(b: &'a [u8], mut f: impl FnMut(&'a [u8]) -> bool) {
+    let mut start: Option<usize> = None;
     let mut i = 0;
-    let mut start = None;
+    let mut emit = |s: usize, mut e: usize| -> bool {
+        while e > s && b[e - 1] == 0 {
+            e -= 1;
+        }
+        e <= s || f(&b[s..e])
+    };
+    // Start code search: look at the third byte first, so most positions are skipped three at a time.
     while i + 2 < b.len() {
-        if b[i] == 0 && b[i + 1] == 0 && b[i + 2] == 1 {
+        if b[i + 2] > 1 {
+            i += 3;
+        } else if b[i + 2] == 1 && b[i + 1] == 0 && b[i] == 0 {
             if let Some(s) = start {
-                let mut e = i;
-                while e > s && b[e - 1] == 0 {
-                    e -= 1;
+                if !emit(s, i) {
+                    return;
                 }
-                nals.push((s, e));
             }
             i += 3;
             start = Some(i);
@@ -500,26 +527,52 @@ pub fn h264_to_avcc(b: &[u8], sps: &mut Option<Vec<u8>>, pps: &mut Option<Vec<u8
             i += 1;
         }
     }
-    if let Some(s) = start {
-        nals.push((s, b.len()));
-    } else if !b.is_empty() {
-        nals.push((0, b.len()));
-    }
-    for (s, e) in nals {
-        if e <= s {
-            continue;
+    match start {
+        Some(s) => {
+            emit(s, b.len());
         }
-        let nal = &b[s..e];
+        None if !b.is_empty() => {
+            emit(0, b.len());
+        }
+        None => {}
+    }
+}
+
+/// Size of an access unit once written as 4-byte length prefixed NAL units (access unit delimiters dropped).
+pub fn h264_avcc_len(b: &[u8]) -> usize {
+    let mut n = 0;
+    h264_nals(b, |nal| {
+        if nal[0] & 0x1f != 9 {
+            n += 4 + nal.len();
+        }
+        true
+    });
+    n
+}
+
+fn h264_avcc_into(b: &[u8], out: &mut Vec<u8>) {
+    h264_nals(b, |nal| {
+        if nal[0] & 0x1f != 9 {
+            out.extend_from_slice(&(nal.len() as u32).to_be_bytes());
+            out.extend_from_slice(nal);
+        }
+        true
+    });
+}
+
+/// The SPS and PPS of an access unit (they come before its first slice, so the search stops there).
+pub fn h264_param_sets(b: &[u8]) -> (Option<&[u8]>, Option<&[u8]>) {
+    let (mut sps, mut pps) = (None, None);
+    h264_nals(b, |nal| {
         match nal[0] & 0x1f {
-            7 => *sps = Some(nal.to_vec()),
-            8 => *pps = Some(nal.to_vec()),
-            9 => continue, // access unit delimiter
+            7 => sps = Some(nal),
+            8 => pps = Some(nal),
+            1..=5 => return false,
             _ => {}
         }
-        out.extend_from_slice(&(nal.len() as u32).to_be_bytes());
-        out.extend_from_slice(nal);
-    }
-    out
+        true
+    });
+    (sps, pps)
 }
 
 pub fn avcc(sps: &[u8], pps: &[u8]) -> Vec<u8> {

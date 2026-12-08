@@ -149,7 +149,7 @@ pub fn vk_name(vk: u32) -> String {
     }
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
 pub struct Settings {
     pub ram_limit_mb: u32,
@@ -186,10 +186,12 @@ pub struct Settings {
     pub start_with_windows: bool,
     pub capture_cursor: bool,
     pub auto_update: bool,
+    pub player_volume: f32,
+    /// Microphone level in the recording (1.0 = as captured), independent of the Windows level.
+    pub mic_gain: f32,
+    pub overlay_in_recordings: bool,
     pub include_apps: Vec<String>,
     pub exclude_apps: Vec<String>,
-    /// Bitrate overrides from measured averages, keyed "codec-WxH-fps-quality" -> kbps (for the "about N min" estimate).
-    pub measured_kbps: std::collections::BTreeMap<String, u32>,
 }
 
 pub fn total_ram_mb() -> u64 {
@@ -250,10 +252,12 @@ impl Default for Settings {
             overlay_takes_focus: false,
             start_with_windows: true,
             capture_cursor: true,
+            player_volume: 0.5,
+            mic_gain: 1.0,
+            overlay_in_recordings: false,
             auto_update: false,
             include_apps: Vec::new(),
             exclude_apps: Vec::new(),
-            measured_kbps: Default::default(),
         }
     }
 }
