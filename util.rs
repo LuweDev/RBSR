@@ -61,7 +61,9 @@ pub fn from_wide(w: &[u16]) -> String {
 }
 
 pub fn data_dir() -> PathBuf {
-    let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
     let d = base.join("InstantReplay");
     let _ = std::fs::create_dir_all(&d);
     d
@@ -79,7 +81,12 @@ pub fn init_log(name: &str) {
             let _ = std::fs::rename(&path, dir.join(format!("{name}.prev.log")));
         }
     }
-    let f = OpenOptions::new().create(true).write(true).truncate(true).open(&path).ok();
+    let f = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&path)
+        .ok();
     let _ = LOG.set(Mutex::new(f));
 }
 
@@ -107,7 +114,11 @@ macro_rules! log {
 pub fn fmt_duration(secs: f64) -> String {
     let s = secs.max(0.0).round() as u64;
     let (h, m, s) = (s / 3600, (s / 60) % 60, s % 60);
-    if h > 0 { format!("{h}:{m:02}:{s:02}") } else { format!("{m}:{s:02}") }
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m}:{s:02}")
+    }
 }
 
 /// Compact human form for the duration selector: "15s", "1m 30s", "5m", "1h 2m".
@@ -117,16 +128,28 @@ pub fn fmt_short(secs: f64) -> String {
         format!("{s}s")
     } else if s < 3600 {
         let (m, r) = (s / 60, s % 60);
-        if r == 0 { format!("{m}m") } else { format!("{m}m {r}s") }
+        if r == 0 {
+            format!("{m}m")
+        } else {
+            format!("{m}m {r}s")
+        }
     } else {
         let (h, m) = (s / 3600, (s / 60) % 60);
-        if m == 0 { format!("{h}h") } else { format!("{h}h {m}m") }
+        if m == 0 {
+            format!("{h}h")
+        } else {
+            format!("{h}h {m}m")
+        }
     }
 }
 
 pub fn fmt_bytes(b: u64) -> String {
     let gb = b as f64 / (1024.0 * 1024.0 * 1024.0);
-    if gb >= 1.0 { format!("{gb:.1} GB") } else { format!("{:.0} MB", b as f64 / (1024.0 * 1024.0)) }
+    if gb >= 1.0 {
+        format!("{gb:.1} GB")
+    } else {
+        format!("{:.0} MB", b as f64 / (1024.0 * 1024.0))
+    }
 }
 
 /// Developer test mode (IR_TEST=1): no autostart entry, overlay visible to screenshots, injected input accepted.

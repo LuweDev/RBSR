@@ -51,7 +51,9 @@ pub fn check(install: bool) {
 
 /// Downloads the available version, replaces this exe and restarts into it.
 pub fn install() {
-    let State::Available { url, .. } = state() else { return };
+    let State::Available { url, .. } = state() else {
+        return;
+    };
     set(State::Installing);
     std::thread::spawn(move || match download_and_swap(&url) {
         Ok(()) => {}
@@ -94,22 +96,39 @@ fn latest() -> std::result::Result<Option<(String, String)>, String> {
 }
 
 fn latest_from(repo: &str) -> std::result::Result<Option<(String, String)>, String> {
-    let body = get(&format!("https://api.github.com/repos/{repo}/releases/latest"))?;
+    let body = get(&format!(
+        "https://api.github.com/repos/{repo}/releases/latest"
+    ))?;
     let v: serde_json::Value = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
-    let tag = v["tag_name"].as_str().ok_or("no tag")?.trim_start_matches('v').to_string();
+    let tag = v["tag_name"]
+        .as_str()
+        .ok_or("no tag")?
+        .trim_start_matches('v')
+        .to_string();
     if !newer(&tag, env!("CARGO_PKG_VERSION")) {
         return Ok(None);
     }
     let url = v["assets"]
         .as_array()
-        .and_then(|a| a.iter().find(|x| x["name"].as_str().is_some_and(|n| n.to_ascii_lowercase().ends_with(".exe"))))
+        .and_then(|a| {
+            a.iter().find(|x| {
+                x["name"]
+                    .as_str()
+                    .is_some_and(|n| n.to_ascii_lowercase().ends_with(".exe"))
+            })
+        })
         .and_then(|x| x["browser_download_url"].as_str())
         .ok_or("no .exe in the release")?;
     Ok(Some((tag, url.to_string())))
 }
 
 fn newer(a: &str, b: &str) -> bool {
-    let parse = |s: &str| s.split(['.', '-']).take(3).map(|p| p.parse::<u64>().unwrap_or(0)).collect::<Vec<_>>();
+    let parse = |s: &str| {
+        s.split(['.', '-'])
+            .take(3)
+            .map(|p| p.parse::<u64>().unwrap_or(0))
+            .collect::<Vec<_>>()
+    };
     parse(a) > parse(b)
 }
 
@@ -137,23 +156,47 @@ fn download_and_swap(url: &str) -> std::result::Result<(), String> {
     crate::log!("update installed, restarting");
     // Release the single-instance lock first so the new copy can start.
     crate::release_instance_lock();
-    std::process::Command::new(&exe).arg("--tray").spawn().map_err(|e| e.to_string())?;
+    std::process::Command::new(&exe)
+        .arg("--tray")
+        .spawn()
+        .map_err(|e| e.to_string())?;
     std::process::exit(0);
 }
 
 /// HTTPS GET with WinHTTP (follows redirects).
 fn get(url: &str) -> std::result::Result<Vec<u8>, String> {
     let rest = url.strip_prefix("https://").ok_or("https only")?;
-    let (host, path) = rest.split_once('/').map(|(h, p)| (h, format!("/{p}"))).unwrap_or((rest, "/".into()));
+    let (host, path) = rest
+        .split_once('/')
+        .map(|(h, p)| (h, format!("/{p}")))
+        .unwrap_or((rest, "/".into()));
     unsafe {
-        let ses = WinHttpOpen(w!("RBSR-Updater"), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, PCWSTR::null(), PCWSTR::null(), 0);
+        let ses = WinHttpOpen(
+            w!("RBSR-Updater"),
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            0,
+        );
         if ses.is_null() {
             return Err("WinHttpOpen failed".into());
         }
         let h_host = HSTRING::from(host);
         let con = WinHttpConnect(ses, &h_host, INTERNET_DEFAULT_HTTPS_PORT as u16, 0);
         let h_path = HSTRING::from(path.as_str());
-        let req = if con.is_null() { std::ptr::null_mut() } else { WinHttpOpenRequest(con, w!("GET"), &h_path, PCWSTR::null(), PCWSTR::null(), std::ptr::null(), WINHTTP_FLAG_SECURE) };
+        let req = if con.is_null() {
+            std::ptr::null_mut()
+        } else {
+            WinHttpOpenRequest(
+                con,
+                w!("GET"),
+                &h_path,
+                PCWSTR::null(),
+                PCWSTR::null(),
+                std::ptr::null(),
+                WINHTTP_FLAG_SECURE,
+            )
+        };
         let close = || {
             if !req.is_null() {
                 let _ = WinHttpCloseHandle(req);
@@ -167,15 +210,25 @@ fn get(url: &str) -> std::result::Result<Vec<u8>, String> {
             close();
             return Err("WinHttpOpenRequest failed".into());
         }
-        let hdr: Vec<u16> = "Accept: application/vnd.github+json\r\n".encode_utf16().collect();
-        let ok = WinHttpSendRequest(req, Some(&hdr), None, 0, 0, 0).is_ok() && WinHttpReceiveResponse(req, std::ptr::null_mut()).is_ok();
+        let hdr: Vec<u16> = "Accept: application/vnd.github+json\r\n"
+            .encode_utf16()
+            .collect();
+        let ok = WinHttpSendRequest(req, Some(&hdr), None, 0, 0, 0).is_ok()
+            && WinHttpReceiveResponse(req, std::ptr::null_mut()).is_ok();
         if !ok {
             close();
             return Err("no response".into());
         }
         let mut status = 0u32;
         let mut len = 4u32;
-        let _ = WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, PCWSTR::null(), Some(&mut status as *mut u32 as *mut _), &mut len, std::ptr::null_mut());
+        let _ = WinHttpQueryHeaders(
+            req,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            PCWSTR::null(),
+            Some(&mut status as *mut u32 as *mut _),
+            &mut len,
+            std::ptr::null_mut(),
+        );
         if status != 200 {
             close();
             return Err(format!("HTTP {status}"));

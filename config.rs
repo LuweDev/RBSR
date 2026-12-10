@@ -66,7 +66,13 @@ pub enum PadShortcut {
 }
 
 impl PadShortcut {
-    pub const ALL: [PadShortcut; 5] = [PadShortcut::HoldShare, PadShortcut::ShareA, PadShortcut::ShareMenu, PadShortcut::ViewMenu, PadShortcut::Off];
+    pub const ALL: [PadShortcut; 5] = [
+        PadShortcut::HoldShare,
+        PadShortcut::ShareA,
+        PadShortcut::ShareMenu,
+        PadShortcut::ViewMenu,
+        PadShortcut::Off,
+    ];
     pub fn label(self) -> &'static str {
         match self {
             PadShortcut::HoldShare => "Hold Share",
@@ -88,7 +94,12 @@ pub enum PadQuickSave {
 }
 
 impl PadQuickSave {
-    pub const ALL: [PadQuickSave; 4] = [PadQuickSave::Off, PadQuickSave::ShareY, PadQuickSave::ShareB, PadQuickSave::DoubleTapShare];
+    pub const ALL: [PadQuickSave; 4] = [
+        PadQuickSave::Off,
+        PadQuickSave::ShareY,
+        PadQuickSave::ShareB,
+        PadQuickSave::DoubleTapShare,
+    ];
     pub fn label(self) -> &'static str {
         match self {
             PadQuickSave::Off => "Off",
@@ -196,7 +207,10 @@ pub struct Settings {
 
 pub fn total_ram_mb() -> u64 {
     use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-    let mut st = MEMORYSTATUSEX { dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+    let mut st = MEMORYSTATUSEX {
+        dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
     unsafe {
         if GlobalMemoryStatusEx(&mut st).is_ok() {
             return st.ullTotalPhys / (1024 * 1024);
@@ -208,14 +222,18 @@ pub fn total_ram_mb() -> u64 {
 pub fn default_save_dir() -> String {
     let videos = unsafe {
         use windows::Win32::UI::Shell::{FOLDERID_Videos, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
-        SHGetKnownFolderPath(&FOLDERID_Videos, KF_FLAG_DEFAULT, None).ok().map(|p| {
-            let s = p.to_string().unwrap_or_default();
-            windows::Win32::System::Com::CoTaskMemFree(Some(p.0 as *const _));
-            s
-        })
+        SHGetKnownFolderPath(&FOLDERID_Videos, KF_FLAG_DEFAULT, None)
+            .ok()
+            .map(|p| {
+                let s = p.to_string().unwrap_or_default();
+                windows::Win32::System::Com::CoTaskMemFree(Some(p.0 as *const _));
+                s
+            })
     };
     let base = videos.filter(|s| !s.is_empty()).unwrap_or_else(|| {
-        std::env::var("USERPROFILE").map(|p| format!("{p}\\Videos")).unwrap_or_else(|_| "C:\\Videos".into())
+        std::env::var("USERPROFILE")
+            .map(|p| format!("{p}\\Videos"))
+            .unwrap_or_else(|_| "C:\\Videos".into())
     });
     format!("{base}\\Instant Replay")
 }
@@ -236,7 +254,7 @@ impl Default for Settings {
             extra_apps: Vec::new(),
             mic_device: String::new(),
             save_dir: default_save_dir(),
-            hotkey_save: Hotkey { mods: 1, vk: 0x79 },    // Alt+F10
+            hotkey_save: Hotkey { mods: 1, vk: 0x79 }, // Alt+F10
             hotkey_overlay: Hotkey { mods: 1, vk: 0x78 }, // Alt+F9
             quick_save_secs: 60,
             last_duration_secs: 60,
@@ -251,7 +269,7 @@ impl Default for Settings {
             pause_while_overlay: false,
             overlay_takes_focus: false,
             start_with_windows: true,
-            capture_cursor: true,
+            capture_cursor: false,
             player_volume: 0.5,
             mic_gain: 1.0,
             overlay_in_recordings: false,
@@ -323,7 +341,9 @@ impl Settings {
             Quality::High => 1.0,
             Quality::Max => 1.6,
         };
-        (base * px.powf(0.85) * fps * q).round().clamp(1500.0, 150_000.0) as u32
+        (base * px.powf(0.85) * fps * q)
+            .round()
+            .clamp(1500.0, 150_000.0) as u32
     }
 
     pub fn quality_preset(&self) -> i32 {

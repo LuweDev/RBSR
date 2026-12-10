@@ -12,7 +12,9 @@ use crate::d3d::{Device, compile_shader, create_tex, texture_desc};
 const SHADER: &str = r#"
 Texture2D<float4> src : register(t0);
 SamplerState samp : register(s0);
-cbuffer P : register(b0) { float scale; float hdr; float whiteNits; float peakNits; };
+// srcMax, maxLum and knee are the tone curve's constants (PQ of the peak, white relative to it, roll-off start),
+// worked out on the CPU when the display changes rather than for every pixel.
+cbuffer P : register(b0) { float scale; float hdr; float whiteNits; float srcMax; float2 lumaTexel; float maxLum; float knee; };
 struct VSOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
 VSOut VSMain(uint id : SV_VertexID) {
     VSOut o;
@@ -41,10 +43,8 @@ float3 toSdrLinear(float3 c) {
         c = max(c, 0.0);
         float m = max(c.r, max(c.g, c.b));
         if (m > 0.0) {
-            float srcMax = pqEnc(peakNits);
-            float maxLum = pqEnc(whiteNits) / srcMax;
             float e = pqEnc(m * whiteNits) / srcMax;
-            float ks = 1.5 * maxLum - 0.5;
+            float ks = knee;
             if (e > ks) {
                 float t = (e - ks) / (1.0 - ks);
                 float t2 = t * t, t3 = t2 * t;
@@ -68,14 +68,27 @@ float2 chromaOf(float3 c) {
     return float2((c.b - y) / 1.8556, (c.r - y) / 1.5748) * (224.0 / 255.0) + 128.0 / 255.0;
 }
 float PSLuma(VSOut i) : SV_Target { return lumaOf(fetch(i.uv)); }
-float2 PSChroma(VSOut i) : SV_Target { return chromaOf(fetch(i.uv)); }
+// Chroma covers 2x2 output pixels: average those four (each a bilinear tap), so a large downscale
+// (4K to 1080p) doesn't skip source columns and fringe edges.
+float3 quad(float2 uv, bool tm) {
+    float2 d = lumaTexel * 0.5;
+    float2 o[4] = { float2(-d.x, -d.y), float2(d.x, -d.y), float2(-d.x, d.y), float2(d.x, d.y) };
+    float3 s = 0;
+    [unroll] for (int k = 0; k < 4; ++k) s += src.SampleLevel(samp, uv + o[k], 0).rgb;
+    s *= 0.25;
+    // HDR: average in linear light, then tone map once (four tone maps per pixel cost more than the rest).
+    return tm ? srgbEnc(toSdrLinear(s)) : s;
+}
+float2 PSChroma(VSOut i) : SV_Target { return chromaOf(quad(i.uv, true)); }
 float PSLuma8(VSOut i) : SV_Target { return lumaOf(fetchGamma(i.uv)); }
-float2 PSChroma8(VSOut i) : SV_Target { return chromaOf(fetchGamma(i.uv)); }
+float2 PSChroma8(VSOut i) : SV_Target { return chromaOf(quad(i.uv, false)); }
 "#;
 
 struct Targets {
     y: ID3D11RenderTargetView,
     uv: ID3D11RenderTargetView,
+    /// Letterbox rectangle the borders were last cleared for (they don't change between frames).
+    cleared: Option<[f32; 4]>,
 }
 
 pub struct Converter {
@@ -92,7 +105,7 @@ pub struct Converter {
     srvs: HashMap<usize, (ID3D11Texture2D, ID3D11ShaderResourceView)>,
     targets: HashMap<usize, Targets>,
     copy: Option<ID3D11Texture2D>,
-    params: [f32; 4],
+    params: [f32; 8],
     params_dirty: bool,
     pub out_w: u32,
     pub out_h: u32,
@@ -115,7 +128,12 @@ impl Converter {
             };
             let mut vs = None;
             d.CreateVertexShader(&vsb, None, Some(&mut vs))?;
-            let cbd = D3D11_BUFFER_DESC { ByteWidth: 16, Usage: D3D11_USAGE_DEFAULT, BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32, ..Default::default() };
+            let cbd = D3D11_BUFFER_DESC {
+                ByteWidth: 32,
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+                ..Default::default()
+            };
             let mut cb = None;
             d.CreateBuffer(&cbd, None, Some(&mut cb))?;
             let sd = D3D11_SAMPLER_DESC {
@@ -128,7 +146,11 @@ impl Converter {
             };
             let mut sampler = None;
             d.CreateSamplerState(&sd, Some(&mut sampler))?;
-            let rd = D3D11_RASTERIZER_DESC { FillMode: D3D11_FILL_SOLID, CullMode: D3D11_CULL_NONE, ..Default::default() };
+            let rd = D3D11_RASTERIZER_DESC {
+                FillMode: D3D11_FILL_SOLID,
+                CullMode: D3D11_CULL_NONE,
+                ..Default::default()
+            };
             let mut raster = None;
             d.CreateRasterizerState(&rd, Some(&mut raster))?;
             let mut bd = D3D11_BLEND_DESC::default();
@@ -149,7 +171,7 @@ impl Converter {
                 srvs: HashMap::new(),
                 targets: HashMap::new(),
                 copy: None,
-                params: [1.0, 0.0, 80.0, 1000.0],
+                params: [1.0, 0.0, 80.0, 1000.0, 0.0, 0.0, 0.0, 0.0],
                 params_dirty: true,
                 out_w,
                 out_h,
@@ -159,7 +181,22 @@ impl Converter {
 
     /// HDR display state of the captured monitor.
     pub fn set_hdr(&mut self, hdr: bool, white_nits: f32, peak_nits: f32) {
-        let p = [if hdr { 80.0 / white_nits.max(1.0) } else { 1.0 }, if hdr { 1.0 } else { 0.0 }, white_nits.max(1.0), peak_nits.max(white_nits + 1.0)];
+        let white = white_nits.max(1.0);
+        let src_max = pq_enc(peak_nits.max(white + 1.0));
+        let max_lum = pq_enc(white) / src_max;
+        // Roll-off only over the top of the range: BT.2390's knee (1.5 * maxLum - 0.5) starts low enough that SDR
+        // white itself came out about 10% dim, which shows on desktop and UI content.
+        let knee = max_lum - 0.15 * (1.0 - max_lum);
+        let p = [
+            if hdr { 80.0 / white } else { 1.0 },
+            if hdr { 1.0 } else { 0.0 },
+            white,
+            src_max,
+            self.params[4],
+            self.params[5],
+            max_lum,
+            knee,
+        ];
         if p != self.params {
             self.params = p;
             self.params_dirty = true;
@@ -170,7 +207,11 @@ impl Converter {
         self.srvs.clear();
     }
 
-    fn srv_for(&mut self, tex: &ID3D11Texture2D, fmt: DXGI_FORMAT) -> Result<ID3D11ShaderResourceView> {
+    fn srv_for(
+        &mut self,
+        tex: &ID3D11Texture2D,
+        fmt: DXGI_FORMAT,
+    ) -> Result<ID3D11ShaderResourceView> {
         let key = tex.as_raw() as usize;
         if let Some((_, v)) = self.srvs.get(&key) {
             return Ok(v.clone());
@@ -181,10 +222,19 @@ impl Converter {
         let d = D3D11_SHADER_RESOURCE_VIEW_DESC {
             Format: fmt,
             ViewDimension: D3D_SRV_DIMENSION_TEXTURE2D,
-            Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D11_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1 } },
+            Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2D: D3D11_TEX2D_SRV {
+                    MostDetailedMip: 0,
+                    MipLevels: 1,
+                },
+            },
         };
         let mut srv = None;
-        unsafe { self.dev.device.CreateShaderResourceView(tex, Some(&d), Some(&mut srv))? };
+        unsafe {
+            self.dev
+                .device
+                .CreateShaderResourceView(tex, Some(&d), Some(&mut srv))?
+        };
         let srv = srv.unwrap();
         self.srvs.insert(key, (tex.clone(), srv.clone()));
         Ok(srv)
@@ -196,16 +246,29 @@ impl Converter {
             let mut d = D3D11_RENDER_TARGET_VIEW_DESC {
                 Format: DXGI_FORMAT_R8_UNORM,
                 ViewDimension: D3D11_RTV_DIMENSION_TEXTURE2D,
-                Anonymous: D3D11_RENDER_TARGET_VIEW_DESC_0 { Texture2D: D3D11_TEX2D_RTV { MipSlice: 0 } },
+                Anonymous: D3D11_RENDER_TARGET_VIEW_DESC_0 {
+                    Texture2D: D3D11_TEX2D_RTV { MipSlice: 0 },
+                },
             };
             let mut y = None;
             let mut uv = None;
             unsafe {
-                self.dev.device.CreateRenderTargetView(tex, Some(&d), Some(&mut y))?;
+                self.dev
+                    .device
+                    .CreateRenderTargetView(tex, Some(&d), Some(&mut y))?;
                 d.Format = DXGI_FORMAT_R8G8_UNORM;
-                self.dev.device.CreateRenderTargetView(tex, Some(&d), Some(&mut uv))?;
+                self.dev
+                    .device
+                    .CreateRenderTargetView(tex, Some(&d), Some(&mut uv))?;
             }
-            self.targets.insert(key, Targets { y: y.unwrap(), uv: uv.unwrap() });
+            self.targets.insert(
+                key,
+                Targets {
+                    y: y.unwrap(),
+                    uv: uv.unwrap(),
+                    cleared: None,
+                },
+            );
         }
         Ok(&self.targets[&key])
     }
@@ -217,8 +280,15 @@ impl Converter {
         let mut input = src.clone();
         let fp16 = sd.Format == DXGI_FORMAT_R16G16B16A16_FLOAT;
         let ok_fmt = fp16 || sd.Format == DXGI_FORMAT_B8G8R8A8_UNORM;
-        if sd.BindFlags & D3D11_BIND_SHADER_RESOURCE.0 as u32 == 0 || !ok_fmt || sd.SampleDesc.Count != 1 {
-            let fmt = if fp16 { DXGI_FORMAT_R16G16B16A16_FLOAT } else { DXGI_FORMAT_B8G8R8A8_UNORM };
+        if sd.BindFlags & D3D11_BIND_SHADER_RESOURCE.0 as u32 == 0
+            || !ok_fmt
+            || sd.SampleDesc.Count != 1
+        {
+            let fmt = if fp16 {
+                DXGI_FORMAT_R16G16B16A16_FLOAT
+            } else {
+                DXGI_FORMAT_B8G8R8A8_UNORM
+            };
             let need_new = match &self.copy {
                 Some(c) => {
                     let cd = texture_desc(c);
@@ -227,8 +297,19 @@ impl Converter {
                 None => true,
             };
             if need_new {
-                self.copy = Some(create_tex(&self.dev.device, sd.Width, sd.Height, fmt, D3D11_BIND_SHADER_RESOURCE, D3D11_RESOURCE_MISC_FLAG(0))?);
-                crate::log!("capture texture needs an intermediate copy (bind 0x{:x}, format {})", sd.BindFlags, sd.Format.0);
+                self.copy = Some(create_tex(
+                    &self.dev.device,
+                    sd.Width,
+                    sd.Height,
+                    fmt,
+                    D3D11_BIND_SHADER_RESOURCE,
+                    D3D11_RESOURCE_MISC_FLAG(0),
+                )?);
+                crate::log!(
+                    "capture texture needs an intermediate copy (bind 0x{:x}, format {})",
+                    sd.BindFlags,
+                    sd.Format.0
+                );
             }
             let c = self.copy.clone().unwrap();
             unsafe { self.dev.context.CopyResource(&c, src) };
@@ -251,18 +332,46 @@ impl Converter {
         let vy = (((oh - vh) / 4.0).round() * 2.0).max(0.0);
         let letterbox = vw < ow || vh < oh;
 
-        let (ps_y, ps_uv) = if fp16 { (self.ps_y.clone(), self.ps_uv.clone()) } else { (self.ps_y8.clone(), self.ps_uv8.clone()) };
+        let (ps_y, ps_uv) = if fp16 {
+            (self.ps_y.clone(), self.ps_uv.clone())
+        } else {
+            (self.ps_y8.clone(), self.ps_uv8.clone())
+        };
+        // One luma pixel in source uv units (the viewport maps the source onto the vw x vh rectangle).
+        let lt = [1.0 / vw, 1.0 / vh];
+        if lt != [self.params[4], self.params[5]] {
+            self.params[4] = lt[0];
+            self.params[5] = lt[1];
+            self.params_dirty = true;
+        }
         let params = self.params;
         let dirty = std::mem::replace(&mut self.params_dirty, false);
         let cb = self.cb.clone();
-        let (vs, sampler, raster, blend) = (self.vs.clone(), self.sampler.clone(), self.raster.clone(), self.blend.clone());
+        let (vs, sampler, raster, blend) = (
+            self.vs.clone(),
+            self.sampler.clone(),
+            self.raster.clone(),
+            self.blend.clone(),
+        );
         let ctx = self.dev.context.clone();
+        // The black borders only need drawing once per pool texture, until the letterbox rectangle changes.
+        let key = dst.as_raw() as usize;
+        let rect = [vx, vy, vw, vh];
+        self.targets_for(dst)?;
+        let clear = match self.targets.get_mut(&key) {
+            Some(e) => {
+                let c = letterbox && e.cleared != Some(rect);
+                e.cleared = if letterbox { Some(rect) } else { None };
+                c
+            }
+            None => letterbox,
+        };
         let t = self.targets_for(dst)?;
         unsafe {
             if dirty {
                 ctx.UpdateSubresource(&cb, 0, None, params.as_ptr() as *const _, 0, 0);
             }
-            if letterbox {
+            if clear {
                 ctx.ClearRenderTargetView(&t.y, &[16.0 / 255.0, 0.0, 0.0, 0.0]);
                 ctx.ClearRenderTargetView(&t.uv, &[0.5, 0.5, 0.0, 0.0]);
             }
@@ -275,13 +384,27 @@ impl Converter {
             ctx.RSSetState(&raster);
             ctx.OMSetBlendState(&blend, None, 0xffff_ffff);
 
-            let vp = D3D11_VIEWPORT { TopLeftX: vx, TopLeftY: vy, Width: vw, Height: vh, MinDepth: 0.0, MaxDepth: 1.0 };
+            let vp = D3D11_VIEWPORT {
+                TopLeftX: vx,
+                TopLeftY: vy,
+                Width: vw,
+                Height: vh,
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            };
             ctx.RSSetViewports(Some(&[vp]));
             ctx.OMSetRenderTargets(Some(&[Some(t.y.clone())]), None);
             ctx.PSSetShader(&ps_y, None);
             ctx.Draw(3, 0);
 
-            let vp2 = D3D11_VIEWPORT { TopLeftX: vx / 2.0, TopLeftY: vy / 2.0, Width: vw / 2.0, Height: vh / 2.0, MinDepth: 0.0, MaxDepth: 1.0 };
+            let vp2 = D3D11_VIEWPORT {
+                TopLeftX: vx / 2.0,
+                TopLeftY: vy / 2.0,
+                Width: vw / 2.0,
+                Height: vh / 2.0,
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            };
             ctx.RSSetViewports(Some(&[vp2]));
             ctx.OMSetRenderTargets(Some(&[Some(t.uv.clone())]), None);
             ctx.PSSetShader(&ps_uv, None);
@@ -295,3 +418,16 @@ impl Converter {
 }
 
 const E_NOTIMPL_HR: HRESULT = HRESULT(0x80004001u32 as i32);
+
+/// SMPTE ST 2084 (PQ) encoding of an absolute luminance, as the shader's pqEnc.
+fn pq_enc(nits: f32) -> f32 {
+    let (m1, m2, c1, c2, c3) = (
+        0.159_301_76_f32,
+        78.843_75_f32,
+        0.835_937_5_f32,
+        18.851_562_f32,
+        18.687_5_f32,
+    );
+    let p = (nits / 10000.0).clamp(0.0, 1.0).powf(m1);
+    ((c1 + c2 * p) / (1.0 + c3 * p)).powf(m2)
+}

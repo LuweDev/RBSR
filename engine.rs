@@ -7,7 +7,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::HWND;
-use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, IsIconic, IsWindow, PostMessageW};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetForegroundWindow, IsIconic, IsWindow, PostMessageW,
+};
 
 use crate::audio::{Audio, AudioConfig, SourceKind, SourceSpec};
 use crate::config::{CaptureMode, CodecPref, EncoderPref, Settings};
@@ -18,7 +20,10 @@ use crate::video::{Target, VideoConfig, VideoPipeline};
 pub enum Cmd {
     Foreground(HWND),
     /// Save the last `secs` seconds ending at `end_qpc`.
-    Save { secs: f64, end_qpc: i64 },
+    Save {
+        secs: f64,
+        end_qpc: i64,
+    },
     Settings(Box<Settings>),
     /// Overlay opened (true) or closed: pauses recording when the user asked for that.
     Overlay(bool),
@@ -90,13 +95,21 @@ pub fn start(settings: Settings, notify: HWND) -> EngineHandle {
         .name("ir-engine".into())
         .spawn(move || {
             unsafe {
-                let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+                let _ = windows::Win32::System::Com::CoInitializeEx(
+                    None,
+                    windows::Win32::System::Com::COINIT_MULTITHREADED,
+                );
             }
             let mut e = Engine::new(settings, st, ev, notify_raw);
             e.run(rx);
         })
         .ok();
-    EngineHandle { tx, status, events, thread }
+    EngineHandle {
+        tx,
+        status,
+        events,
+        thread,
+    }
 }
 
 /// How long a window's GPU use is sampled before deciding it is a game.
@@ -137,7 +150,12 @@ struct Engine {
 }
 
 impl Engine {
-    fn new(s: Settings, status: Arc<Mutex<Status>>, events: Arc<Mutex<Vec<Event>>>, notify: usize) -> Engine {
+    fn new(
+        s: Settings,
+        status: Arc<Mutex<Status>>,
+        events: Arc<Mutex<Vec<Event>>>,
+        notify: usize,
+    ) -> Engine {
         crate::audio::set_mic_gain(s.mic_gain);
         let ring = Arc::new(Ring::new(s.ram_limit_mb));
         Engine {
@@ -173,7 +191,12 @@ impl Engine {
         self.on_foreground(fg);
         self.evaluate();
         loop {
-            let wait = if self.cur.is_some() || self.fg_recheck.is_some() || self.restart_at.is_some() { Duration::from_millis(500) } else { Duration::from_secs(2) };
+            let wait =
+                if self.cur.is_some() || self.fg_recheck.is_some() || self.restart_at.is_some() {
+                    Duration::from_millis(500)
+                } else {
+                    Duration::from_secs(2)
+                };
             match rx.recv_timeout(wait) {
                 Ok(Cmd::Quit) | Err(RecvTimeoutError::Disconnected) => break,
                 Ok(c) => self.handle(c),
@@ -249,13 +272,31 @@ impl Engine {
                             Some(p) if p.started.elapsed() >= GPU_SAMPLE => Some(p.read()),
                             _ => None,
                         };
-                        match detect::judge(&fg, &self.s.include_apps, &self.s.exclude_apps, &self.known, gpu) {
-                            Verdict::Game => w = Some(Want { target: Target::Window(fg.hwnd), name: detect::display_name(&fg), pid: fg.pid }),
-                            Verdict::Maybe => self.fg_recheck = Some(Instant::now() + Duration::from_secs(3)),
+                        match detect::judge(
+                            &fg,
+                            &self.s.include_apps,
+                            &self.s.exclude_apps,
+                            &self.known,
+                            gpu,
+                        ) {
+                            Verdict::Game => {
+                                w = Some(Want {
+                                    target: Target::Window(fg.hwnd),
+                                    name: detect::display_name(&fg),
+                                    pid: fg.pid,
+                                })
+                            }
+                            Verdict::Maybe => {
+                                self.fg_recheck = Some(Instant::now() + Duration::from_secs(3))
+                            }
                             Verdict::NeedGpu => {
                                 // Sample in the background and look again when it is due.
                                 self.probe = probe.or_else(|| detect::GpuProbe::start(fg.pid));
-                                let due = self.probe.as_ref().map(|p| p.started + GPU_SAMPLE).unwrap_or_else(|| Instant::now() + Duration::from_secs(3));
+                                let due = self
+                                    .probe
+                                    .as_ref()
+                                    .map(|p| p.started + GPU_SAMPLE)
+                                    .unwrap_or_else(|| Instant::now() + Duration::from_secs(3));
                                 self.fg_recheck = Some(due);
                             }
                             Verdict::NotGame => {}
@@ -289,8 +330,16 @@ impl Engine {
 
     fn desktop_want(&self) -> Want {
         let mons = crate::d3d::monitors();
-        let m = mons.get(self.s.monitor as usize).or(mons.first()).copied().unwrap_or_default();
-        Want { target: Target::Monitor(m), name: "Desktop".into(), pid: 0 }
+        let m = mons
+            .get(self.s.monitor as usize)
+            .or(mons.first())
+            .copied()
+            .unwrap_or_default();
+        Want {
+            target: Target::Monitor(m),
+            name: "Desktop".into(),
+            pid: 0,
+        }
     }
 
     fn video_config(&self, w: u32, h: u32) -> VideoConfig {
@@ -324,7 +373,14 @@ impl Engine {
             }
         };
         let cfg = self.video_config(sw, sh);
-        crate::log!("recording {} ({}x{} -> {}x{})", w.name, sw, sh, cfg.out_w, cfg.out_h);
+        crate::log!(
+            "recording {} ({}x{} -> {}x{})",
+            w.name,
+            sw,
+            sh,
+            cfg.out_w,
+            cfg.out_h
+        );
         match VideoPipeline::start(w.target, &cfg, self.ring.clone()) {
             Ok(v) => {
                 self.video = Some(v);
@@ -340,7 +396,13 @@ impl Engine {
         }
         let specs = self.audio_sources(&w);
         self.audio_specs = specs.clone();
-        self.audio = Some(Audio::start(AudioConfig { sources: specs, kbps: self.s.audio_kbps }, self.ring.clone()));
+        self.audio = Some(Audio::start(
+            AudioConfig {
+                sources: specs,
+                kbps: self.s.audio_kbps,
+            },
+            self.ring.clone(),
+        ));
         self.last_name = w.name.clone();
         self.cur = Some(w);
         self.restart_at = None;
@@ -356,21 +418,40 @@ impl Engine {
 
     fn audio_sources(&self, w: &Want) -> Vec<SourceSpec> {
         let mut v = Vec::new();
-        if self.s.all_desktop_audio || w.pid == 0 {
-            v.push(SourceSpec { kind: SourceKind::System, name: "Desktop".into() });
+        let desktop = self.s.all_desktop_audio || w.pid == 0;
+        if desktop {
+            v.push(SourceSpec {
+                kind: SourceKind::System,
+                name: "Desktop".into(),
+                beside_desktop: false,
+            });
         } else {
-            v.push(SourceSpec { kind: SourceKind::Process(w.pid), name: w.name.clone() });
-            for app in &self.s.extra_apps {
-                // One loopback per app; the tree mode covers its child processes, so use the oldest instance.
-                if let Some(&pid) = detect::pids_of(app).first() {
-                    if pid != w.pid {
-                        v.push(SourceSpec { kind: SourceKind::Process(pid), name: app.trim_end_matches(".exe").to_string() });
-                    }
+            v.push(SourceSpec {
+                kind: SourceKind::Process(w.pid),
+                name: w.name.clone(),
+                beside_desktop: false,
+            });
+        }
+        // Chosen apps get their own tracks in both modes. Next to the desktop they matter most when the app plays
+        // to another device (a headset or a virtual cable), which the desktop's loopback never hears.
+        for app in &self.s.extra_apps {
+            // One loopback per app; the tree mode covers its child processes, so use the oldest instance.
+            if let Some(&pid) = detect::pids_of(app).first() {
+                if pid != w.pid {
+                    v.push(SourceSpec {
+                        kind: SourceKind::Process(pid),
+                        name: app.trim_end_matches(".exe").to_string(),
+                        beside_desktop: desktop,
+                    });
                 }
             }
         }
         if !self.s.mic_device.is_empty() {
-            v.push(SourceSpec { kind: SourceKind::Mic(self.s.mic_device.clone()), name: "Mic".into() });
+            v.push(SourceSpec {
+                kind: SourceKind::Mic(self.s.mic_device.clone()),
+                name: "Mic".into(),
+                beside_desktop: false,
+            });
         }
         v
     }
@@ -397,9 +478,16 @@ impl Engine {
             || ns.codec != self.s.codec
             || ns.encoder != self.s.encoder
             || ns.capture_cursor != self.s.capture_cursor
-            || (ns.monitor != self.s.monitor && self.cur.as_ref().map(|c| c.pid == 0).unwrap_or(false));
-        let audio_changed = ns.audio_kbps != self.s.audio_kbps || ns.all_desktop_audio != self.s.all_desktop_audio || ns.extra_apps != self.s.extra_apps || ns.mic_device != self.s.mic_device;
-        let mode_changed = ns.mode != self.s.mode || ns.record_desktop != self.s.record_desktop || ns.include_apps != self.s.include_apps || ns.exclude_apps != self.s.exclude_apps;
+            || (ns.monitor != self.s.monitor
+                && self.cur.as_ref().map(|c| c.pid == 0).unwrap_or(false));
+        let audio_changed = ns.audio_kbps != self.s.audio_kbps
+            || ns.all_desktop_audio != self.s.all_desktop_audio
+            || ns.extra_apps != self.s.extra_apps
+            || ns.mic_device != self.s.mic_device;
+        let mode_changed = ns.mode != self.s.mode
+            || ns.record_desktop != self.s.record_desktop
+            || ns.include_apps != self.s.include_apps
+            || ns.exclude_apps != self.s.exclude_apps;
         if ns.ram_limit_mb != self.s.ram_limit_mb {
             self.ring.set_limit(ns.ram_limit_mb);
         }
@@ -415,7 +503,13 @@ impl Engine {
                 if self.audio.is_some() {
                     self.audio = None;
                     self.audio_specs = specs.clone();
-                    self.audio = Some(Audio::start(AudioConfig { sources: specs, kbps: self.s.audio_kbps }, self.ring.clone()));
+                    self.audio = Some(Audio::start(
+                        AudioConfig {
+                            sources: specs,
+                            kbps: self.s.audio_kbps,
+                        },
+                        self.ring.clone(),
+                    ));
                 }
             }
         }
@@ -436,7 +530,11 @@ impl Engine {
             }
         }
         // Game window closed.
-        if let Some(Want { target: Target::Window(h), .. }) = self.cur.as_ref() {
+        if let Some(Want {
+            target: Target::Window(h),
+            ..
+        }) = self.cur.as_ref()
+        {
             if !unsafe { IsWindow(Some(*h)).as_bool() } {
                 crate::log!("game window closed");
                 self.stop_recording();
@@ -451,7 +549,14 @@ impl Engine {
                 let why = v.shared.fail_reason.lock().unwrap().clone();
                 self.last_error = "Recovering from a GPU error".into();
                 crate::log!("rebuilding video after failure: {why}");
-                if why.contains("encode") && self.video.as_ref().map(|v| v.codec == Codec::Av1).unwrap_or(false) && why.contains("Init") {
+                if why.contains("encode")
+                    && self
+                        .video
+                        .as_ref()
+                        .map(|v| v.codec == Codec::Av1)
+                        .unwrap_or(false)
+                    && why.contains("Init")
+                {
                     self.force_h264 = true;
                 }
                 if let Some(w) = self.cur.clone() {
@@ -494,12 +599,32 @@ impl Engine {
     }
 
     fn save(&mut self, secs: f64, end_qpc: i64) {
+        let asked = secs;
+        // Frames reach the buffer a little after they're captured (they're converted and encoded in small
+        // batches): give the newest ones up to a quarter second, so the clip doesn't end early or on a held frame.
+        if let Some(v) = &self.video {
+            let frame = crate::util::qpc_freq() / v.fps.max(1) as i64;
+            let t = Instant::now();
+            while self.ring.last_video_pts() < end_qpc - frame
+                && t.elapsed() < Duration::from_millis(250)
+                && !v.failed()
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        let ts = Instant::now();
         let Some(snap) = self.ring.snapshot(end_qpc, secs) else {
             crate::log!("save: nothing recorded yet");
             self.push_event(Event::SaveFailed("Nothing recorded yet".into()));
             return;
         };
-        crate::log!("save: {} video frames (skip {}), audio packets {:?}", snap.video.len(), snap.skip_frames, snap.audio.iter().map(|a| a.len()).collect::<Vec<_>>());
+        crate::log!(
+            "save: {} video frames (skip {}), audio packets {:?}, snapshot {} us",
+            snap.video.len(),
+            snap.skip_frames,
+            snap.audio.iter().map(|a| a.len()).collect::<Vec<_>>(),
+            ts.elapsed().as_micros()
+        );
         let name = match &self.cur {
             Some(c) => c.name.clone(),
             None if !self.last_name.is_empty() => self.last_name.clone(),
@@ -523,6 +648,9 @@ impl Engine {
             let ev = match crate::save::write_clip(&snap, &path, kbps) {
                 Ok(r) => {
                     crate::log!("saved {} ({:.1} s, {} bytes) in {} ms", r.path.display(), r.secs, r.bytes, t.elapsed().as_millis());
+                    if r.secs < asked - 0.5 {
+                        crate::log!("save: clip is shorter than the {asked:.1} s asked for (the buffer didn't reach back that far)");
+                    }
                     Event::Saved { path: r.path, secs: r.secs }
                 }
                 Err(e) => {
@@ -542,7 +670,12 @@ impl Engine {
     fn push_event(&self, e: Event) {
         self.events.lock().unwrap().push(e);
         unsafe {
-            let _ = PostMessageW(Some(HWND(self.notify as *mut _)), WM_ENGINE_EVENT, Default::default(), Default::default());
+            let _ = PostMessageW(
+                Some(HWND(self.notify as *mut _)),
+                WM_ENGINE_EVENT,
+                Default::default(),
+                Default::default(),
+            );
         }
     }
 
@@ -550,9 +683,17 @@ impl Engine {
         let rs = self.ring.stats();
         let mut st = self.status.lock().unwrap();
         st.recording = self.video.is_some();
-        st.paused = self.video.as_ref().map(|v| v.shared.paused.load(Relaxed)).unwrap_or(false);
+        st.paused = self
+            .video
+            .as_ref()
+            .map(|v| v.shared.paused.load(Relaxed))
+            .unwrap_or(false);
         st.user_paused = self.user_paused;
-        st.target = self.cur.as_ref().map(|c| c.name.clone()).unwrap_or_default();
+        st.target = self
+            .cur
+            .as_ref()
+            .map(|c| c.name.clone())
+            .unwrap_or_default();
         st.buffered_secs = rs.buffered_secs;
         st.ram_used = rs.bytes_used;
         st.ram_limit = rs.limit_bytes;
@@ -560,7 +701,11 @@ impl Engine {
         st.error = self.last_error.clone();
         if let Some(v) = &self.video {
             st.encoder = v.encoder_name.to_string();
-            st.codec = if v.codec == Codec::Av1 { "AV1".into() } else { "H.264".into() };
+            st.codec = if v.codec == Codec::Av1 {
+                "AV1".into()
+            } else {
+                "H.264".into()
+            };
             st.size = (v.out_w, v.out_h);
             st.fps = v.fps;
         }

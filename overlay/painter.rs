@@ -56,6 +56,10 @@ pub struct Painter {
     vb: Option<(ID3D11Buffer, usize)>,
     ib: Option<(ID3D11Buffer, usize)>,
     textures: HashMap<TextureId, Tex>,
+    /// Per-frame geometry, kept between frames so painting doesn't allocate.
+    verts: Vec<Vtx>,
+    idx: Vec<u32>,
+    draws: Vec<(RECT, TextureId, u32, u32, i32)>,
     /// External textures (thumbnails, video frames) by user id.
     pub user: HashMap<u64, ID3D11ShaderResourceView>,
 }
@@ -70,14 +74,47 @@ impl Painter {
             let mut ps = None;
             dev.CreatePixelShader(&psb, None, Some(&mut ps))?;
             let elems = [
-                D3D11_INPUT_ELEMENT_DESC { SemanticName: s!("POSITION"), SemanticIndex: 0, Format: DXGI_FORMAT_R32G32_FLOAT, InputSlot: 0, AlignedByteOffset: 0, InputSlotClass: D3D11_INPUT_PER_VERTEX_DATA, InstanceDataStepRate: 0 },
-                D3D11_INPUT_ELEMENT_DESC { SemanticName: s!("TEXCOORD"), SemanticIndex: 0, Format: DXGI_FORMAT_R32G32_FLOAT, InputSlot: 0, AlignedByteOffset: 8, InputSlotClass: D3D11_INPUT_PER_VERTEX_DATA, InstanceDataStepRate: 0 },
-                D3D11_INPUT_ELEMENT_DESC { SemanticName: s!("COLOR"), SemanticIndex: 0, Format: DXGI_FORMAT_R8G8B8A8_UNORM, InputSlot: 0, AlignedByteOffset: 16, InputSlotClass: D3D11_INPUT_PER_VERTEX_DATA, InstanceDataStepRate: 0 },
+                D3D11_INPUT_ELEMENT_DESC {
+                    SemanticName: s!("POSITION"),
+                    SemanticIndex: 0,
+                    Format: DXGI_FORMAT_R32G32_FLOAT,
+                    InputSlot: 0,
+                    AlignedByteOffset: 0,
+                    InputSlotClass: D3D11_INPUT_PER_VERTEX_DATA,
+                    InstanceDataStepRate: 0,
+                },
+                D3D11_INPUT_ELEMENT_DESC {
+                    SemanticName: s!("TEXCOORD"),
+                    SemanticIndex: 0,
+                    Format: DXGI_FORMAT_R32G32_FLOAT,
+                    InputSlot: 0,
+                    AlignedByteOffset: 8,
+                    InputSlotClass: D3D11_INPUT_PER_VERTEX_DATA,
+                    InstanceDataStepRate: 0,
+                },
+                D3D11_INPUT_ELEMENT_DESC {
+                    SemanticName: s!("COLOR"),
+                    SemanticIndex: 0,
+                    Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                    InputSlot: 0,
+                    AlignedByteOffset: 16,
+                    InputSlotClass: D3D11_INPUT_PER_VERTEX_DATA,
+                    InstanceDataStepRate: 0,
+                },
             ];
             let mut layout = None;
             dev.CreateInputLayout(&elems, &vsb, Some(&mut layout))?;
             let mut cb = None;
-            dev.CreateBuffer(&D3D11_BUFFER_DESC { ByteWidth: 16, Usage: D3D11_USAGE_DEFAULT, BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32, ..Default::default() }, None, Some(&mut cb))?;
+            dev.CreateBuffer(
+                &D3D11_BUFFER_DESC {
+                    ByteWidth: 16,
+                    Usage: D3D11_USAGE_DEFAULT,
+                    BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+                    ..Default::default()
+                },
+                None,
+                Some(&mut cb),
+            )?;
             let sd = D3D11_SAMPLER_DESC {
                 Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
                 AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
@@ -101,7 +138,12 @@ impl Painter {
             };
             let mut blend = None;
             dev.CreateBlendState(&bd, Some(&mut blend))?;
-            let rd = D3D11_RASTERIZER_DESC { FillMode: D3D11_FILL_SOLID, CullMode: D3D11_CULL_NONE, ScissorEnable: true.into(), ..Default::default() };
+            let rd = D3D11_RASTERIZER_DESC {
+                FillMode: D3D11_FILL_SOLID,
+                CullMode: D3D11_CULL_NONE,
+                ScissorEnable: true.into(),
+                ..Default::default()
+            };
             let mut raster = None;
             dev.CreateRasterizerState(&rd, Some(&mut raster))?;
             Ok(Painter {
@@ -117,6 +159,9 @@ impl Painter {
                 vb: None,
                 ib: None,
                 textures: HashMap::new(),
+                verts: Vec::new(),
+                idx: Vec::new(),
+                draws: Vec::new(),
                 user: HashMap::new(),
             })
         }
@@ -124,13 +169,33 @@ impl Painter {
 
     fn update_texture(&mut self, id: TextureId, delta: &ImageDelta) -> Result<()> {
         let (w, h, pixels): (u32, u32, Vec<u8>) = match &delta.image {
-            ImageData::Color(img) => (img.resolution()[0] as u32, img.resolution()[1] as u32, img.pixels().iter().flat_map(|c| c.to_array()).collect()),
+            ImageData::Color(img) => (
+                img.resolution()[0] as u32,
+                img.resolution()[1] as u32,
+                img.pixels().iter().flat_map(|c| c.to_array()).collect(),
+            ),
         };
         if let Some(pos) = delta.pos {
             if let Some(t) = self.textures.get(&id) {
-                let b = D3D11_BOX { left: pos[0] as u32, top: pos[1] as u32, front: 0, right: pos[0] as u32 + w, bottom: pos[1] as u32 + h, back: 1 };
+                let b = D3D11_BOX {
+                    left: pos[0] as u32,
+                    top: pos[1] as u32,
+                    front: 0,
+                    right: pos[0] as u32 + w,
+                    bottom: pos[1] as u32 + h,
+                    back: 1,
+                };
                 if b.right <= t.w && b.bottom <= t.h {
-                    unsafe { self.ctx.UpdateSubresource(&t.tex, 0, Some(&b), pixels.as_ptr() as *const _, w * 4, 0) };
+                    unsafe {
+                        self.ctx.UpdateSubresource(
+                            &t.tex,
+                            0,
+                            Some(&b),
+                            pixels.as_ptr() as *const _,
+                            w * 4,
+                            0,
+                        )
+                    };
                 }
             }
             return Ok(());
@@ -141,33 +206,64 @@ impl Painter {
             MipLevels: 1,
             ArraySize: 1,
             Format: DXGI_FORMAT_R8G8B8A8_UNORM,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
             Usage: D3D11_USAGE_DEFAULT,
             BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
             ..Default::default()
         };
-        let init = D3D11_SUBRESOURCE_DATA { pSysMem: pixels.as_ptr() as *const _, SysMemPitch: w * 4, SysMemSlicePitch: 0 };
+        let init = D3D11_SUBRESOURCE_DATA {
+            pSysMem: pixels.as_ptr() as *const _,
+            SysMemPitch: w * 4,
+            SysMemSlicePitch: 0,
+        };
         let mut tex = None;
         unsafe { self.dev.CreateTexture2D(&d, Some(&init), Some(&mut tex))? };
         let tex = tex.unwrap();
         let mut srv = None;
-        unsafe { self.dev.CreateShaderResourceView(&tex, None, Some(&mut srv))? };
-        self.textures.insert(id, Tex { tex, srv: srv.unwrap(), w, h });
+        unsafe {
+            self.dev
+                .CreateShaderResourceView(&tex, None, Some(&mut srv))?
+        };
+        self.textures.insert(
+            id,
+            Tex {
+                tex,
+                srv: srv.unwrap(),
+                w,
+                h,
+            },
+        );
         Ok(())
     }
 
-    pub fn paint(&mut self, rtv: &ID3D11RenderTargetView, width: u32, height: u32, ppp: f32, prims: &[ClippedPrimitive], delta: &TexturesDelta) -> Result<()> {
+    pub fn paint(
+        &mut self,
+        rtv: &ID3D11RenderTargetView,
+        width: u32,
+        height: u32,
+        ppp: f32,
+        prims: &[ClippedPrimitive],
+        delta: &TexturesDelta,
+    ) -> Result<()> {
         for (id, d) in &delta.set {
             for d in d.iter() {
                 self.update_texture(*id, d)?;
             }
         }
         // Gather geometry.
-        let mut verts: Vec<Vtx> = Vec::new();
-        let mut idx: Vec<u32> = Vec::new();
-        let mut draws: Vec<(RECT, TextureId, u32, u32, i32)> = Vec::new();
+        let mut verts = std::mem::take(&mut self.verts);
+        let mut idx = std::mem::take(&mut self.idx);
+        let mut draws = std::mem::take(&mut self.draws);
+        verts.clear();
+        idx.clear();
+        draws.clear();
         for p in prims {
-            let Primitive::Mesh(m) = &p.primitive else { continue };
+            let Primitive::Mesh(m) = &p.primitive else {
+                continue;
+            };
             if m.indices.is_empty() {
                 continue;
             }
@@ -182,7 +278,11 @@ impl Painter {
                 continue;
             }
             let base = verts.len() as i32;
-            verts.extend(m.vertices.iter().map(|v| Vtx { pos: [v.pos.x * ppp, v.pos.y * ppp], uv: [v.uv.x, v.uv.y], col: v.color.to_array() }));
+            verts.extend(m.vertices.iter().map(|v| Vtx {
+                pos: [v.pos.x * ppp, v.pos.y * ppp],
+                uv: [v.uv.x, v.uv.y],
+                col: v.color.to_array(),
+            }));
             let start = idx.len() as u32;
             idx.extend_from_slice(&m.indices);
             draws.push((r, m.texture_id, start, m.indices.len() as u32, base));
@@ -192,9 +292,24 @@ impl Painter {
             ctx.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
             ctx.ClearRenderTargetView(rtv, &[0.0, 0.0, 0.0, 0.0]);
             if !verts.is_empty() {
-                let vb = ensure_buffer(&self.dev, &mut self.vb, verts.len() * std::mem::size_of::<Vtx>(), D3D11_BIND_VERTEX_BUFFER)?;
-                let ib = ensure_buffer(&self.dev, &mut self.ib, idx.len() * 4, D3D11_BIND_INDEX_BUFFER)?;
-                upload(ctx, &vb, verts.as_ptr() as *const u8, verts.len() * std::mem::size_of::<Vtx>())?;
+                let vb = ensure_buffer(
+                    &self.dev,
+                    &mut self.vb,
+                    verts.len() * std::mem::size_of::<Vtx>(),
+                    D3D11_BIND_VERTEX_BUFFER,
+                )?;
+                let ib = ensure_buffer(
+                    &self.dev,
+                    &mut self.ib,
+                    idx.len() * 4,
+                    D3D11_BIND_INDEX_BUFFER,
+                )?;
+                upload(
+                    ctx,
+                    &vb,
+                    verts.as_ptr() as *const u8,
+                    verts.len() * std::mem::size_of::<Vtx>(),
+                )?;
                 upload(ctx, &ib, idx.as_ptr() as *const u8, idx.len() * 4)?;
                 let screen = [width as f32, height as f32, 0.0, 0.0];
                 ctx.UpdateSubresource(&self.cb, 0, None, screen.as_ptr() as *const _, 0, 0);
@@ -210,8 +325,15 @@ impl Painter {
                 ctx.PSSetSamplers(0, Some(&[Some(self.sampler_lin.clone())]));
                 ctx.OMSetBlendState(&self.blend, None, 0xffff_ffff);
                 ctx.RSSetState(&self.raster);
-                ctx.RSSetViewports(Some(&[D3D11_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: width as f32, Height: height as f32, MinDepth: 0.0, MaxDepth: 1.0 }]));
-                for (r, tid, start, count, base) in draws {
+                ctx.RSSetViewports(Some(&[D3D11_VIEWPORT {
+                    TopLeftX: 0.0,
+                    TopLeftY: 0.0,
+                    Width: width as f32,
+                    Height: height as f32,
+                    MinDepth: 0.0,
+                    MaxDepth: 1.0,
+                }]));
+                for &(r, tid, start, count, base) in &draws {
                     let srv = match tid {
                         TextureId::Managed(_) => self.textures.get(&tid).map(|t| t.srv.clone()),
                         TextureId::User(u) => self.user.get(&u).cloned(),
@@ -227,18 +349,32 @@ impl Painter {
         for id in &delta.free {
             self.textures.remove(id);
         }
+        self.verts = verts;
+        self.idx = idx;
+        self.draws = draws;
         Ok(())
     }
 }
 
-fn ensure_buffer(dev: &ID3D11Device, slot: &mut Option<(ID3D11Buffer, usize)>, bytes: usize, bind: D3D11_BIND_FLAG) -> Result<ID3D11Buffer> {
+fn ensure_buffer(
+    dev: &ID3D11Device,
+    slot: &mut Option<(ID3D11Buffer, usize)>,
+    bytes: usize,
+    bind: D3D11_BIND_FLAG,
+) -> Result<ID3D11Buffer> {
     if let Some((b, cap)) = slot {
         if *cap >= bytes {
             return Ok(b.clone());
         }
     }
     let cap = bytes.next_power_of_two().max(65536);
-    let d = D3D11_BUFFER_DESC { ByteWidth: cap as u32, Usage: D3D11_USAGE_DYNAMIC, BindFlags: bind.0 as u32, CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32, ..Default::default() };
+    let d = D3D11_BUFFER_DESC {
+        ByteWidth: cap as u32,
+        Usage: D3D11_USAGE_DYNAMIC,
+        BindFlags: bind.0 as u32,
+        CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+        ..Default::default()
+    };
     let mut b = None;
     unsafe { dev.CreateBuffer(&d, None, Some(&mut b))? };
     let b = b.unwrap();

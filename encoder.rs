@@ -15,7 +15,13 @@ struct Ctx {
     sink: Sink,
 }
 
-unsafe extern "C" fn on_packet(user: *mut c_void, data: *const u8, size: usize, key: i32, idx: u64) {
+unsafe extern "C" fn on_packet(
+    user: *mut c_void,
+    data: *const u8,
+    size: usize,
+    key: i32,
+    idx: u64,
+) {
     let ctx = unsafe { &mut *(user as *mut Ctx) };
     let bytes = unsafe { std::slice::from_raw_parts(data, size) };
     (ctx.sink)(bytes, key != 0, idx);
@@ -55,7 +61,14 @@ pub fn vendor_name(v: i32) -> &'static str {
 
 impl Encoder {
     /// Tries the device's own vendor first (or the user's choice), AV1 then H.264.
-    pub fn create(dev: &ID3D11Device, adapter_vendor: u32, pref_vendor: i32, p: &EncParams, pool: &[ID3D11Texture2D], mut make_sink: impl FnMut(Codec) -> Sink) -> Result<Encoder, String> {
+    pub fn create(
+        dev: &ID3D11Device,
+        adapter_vendor: u32,
+        pref_vendor: i32,
+        p: &EncParams,
+        pool: &[ID3D11Texture2D],
+        mut make_sink: impl FnMut(Codec) -> Sink,
+    ) -> Result<Encoder, String> {
         let own = match adapter_vendor {
             VENDOR_NVIDIA => 1,
             VENDOR_AMD => 2,
@@ -69,7 +82,11 @@ impl Encoder {
         if own != 0 && !vendors.contains(&own) {
             vendors.push(own);
         }
-        let codecs: Vec<Codec> = if p.force_h264 || !p.prefer_av1 { vec![Codec::H264] } else { vec![Codec::Av1, Codec::H264] };
+        let codecs: Vec<Codec> = if p.force_h264 || !p.prefer_av1 {
+            vec![Codec::H264]
+        } else {
+            vec![Codec::Av1, Codec::H264]
+        };
         let raw: Vec<*mut c_void> = pool.iter().map(|t| t.as_raw()).collect();
         let mut errors = Vec::new();
         for &codec in &codecs {
@@ -80,20 +97,49 @@ impl Encoder {
                     width: p.width,
                     height: p.height,
                     fps: p.fps,
-                    bitrate_kbps: if codec == Codec::Av1 { p.kbps_av1 } else { p.kbps_h264 },
-                    max_bitrate_kbps: (if codec == Codec::Av1 { p.kbps_av1 } else { p.kbps_h264 }) * 3 / 2,
+                    bitrate_kbps: if codec == Codec::Av1 {
+                        p.kbps_av1
+                    } else {
+                        p.kbps_h264
+                    },
+                    max_bitrate_kbps: (if codec == Codec::Av1 {
+                        p.kbps_av1
+                    } else {
+                        p.kbps_h264
+                    }) * 3
+                        / 2,
                     gop_frames: p.gop,
                     quality: p.quality,
                 };
-                let mut ctx = Box::new(Ctx { sink: make_sink(codec) });
+                let mut ctx = Box::new(Ctx {
+                    sink: make_sink(codec),
+                });
                 let mut err = [0u8; 512];
                 let h = unsafe {
-                    ir_enc_create(dev.as_raw(), &cfg, raw.as_ptr(), raw.len() as i32, on_packet, &mut *ctx as *mut Ctx as *mut c_void, err.as_mut_ptr(), err.len() as i32)
+                    ir_enc_create(
+                        dev.as_raw(),
+                        &cfg,
+                        raw.as_ptr(),
+                        raw.len() as i32,
+                        on_packet,
+                        &mut *ctx as *mut Ctx as *mut c_void,
+                        err.as_mut_ptr(),
+                        err.len() as i32,
+                    )
                 };
                 if !h.is_null() {
-                    return Ok(Encoder { h, _ctx: ctx, codec, vendor_name: vendor_name(v), _pool: pool.to_vec(), _dev: dev.clone() });
+                    return Ok(Encoder {
+                        h,
+                        _ctx: ctx,
+                        codec,
+                        vendor_name: vendor_name(v),
+                        _pool: pool.to_vec(),
+                        _dev: dev.clone(),
+                    });
                 }
-                let msg = String::from_utf8_lossy(&err[..err.iter().position(|&b| b == 0).unwrap_or(0)]).into_owned();
+                let msg =
+                    String::from_utf8_lossy(&err[..err.iter().position(|&b| b == 0).unwrap_or(0)])
+                        .into_owned();
                 crate::log!("encoder {} {:?} unavailable: {msg}", vendor_name(v), codec);
                 errors.push(msg);
             }
@@ -107,7 +153,10 @@ impl Encoder {
         }
         let mut buf = [0u8; 256];
         unsafe { ir_enc_last_error(self.h, buf.as_mut_ptr(), buf.len() as i32) };
-        Err(String::from_utf8_lossy(&buf[..buf.iter().position(|&b| b == 0).unwrap_or(0)]).into_owned())
+        Err(
+            String::from_utf8_lossy(&buf[..buf.iter().position(|&b| b == 0).unwrap_or(0)])
+                .into_owned(),
+        )
     }
 }
 

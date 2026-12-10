@@ -290,6 +290,11 @@ struct Amf final : Encoder {
             prop(AMF_VIDEO_ENCODER_B_PIC_PATTERN, (amf_int64)0);
             prop(AMF_VIDEO_ENCODER_PRE_ANALYSIS_ENABLE, false);
             prop(AMF_VIDEO_ENCODER_QUERY_TIMEOUT, (amf_int64)50);
+            // Signal what the converter produces: BT.709, limited range.
+            prop(AMF_VIDEO_ENCODER_OUTPUT_COLOR_PROFILE, (amf_int64)AMF_VIDEO_CONVERTER_COLOR_PROFILE_709);
+            prop(AMF_VIDEO_ENCODER_OUTPUT_TRANSFER_CHARACTERISTIC, (amf_int64)AMF_COLOR_TRANSFER_CHARACTERISTIC_BT709);
+            prop(AMF_VIDEO_ENCODER_OUTPUT_COLOR_PRIMARIES, (amf_int64)AMF_COLOR_PRIMARIES_BT709);
+            prop(AMF_VIDEO_ENCODER_FULL_RANGE_COLOR, false);
         } else if (cfg.codec == 1) {
             prop(AMF_VIDEO_ENCODER_HEVC_USAGE, AMF_VIDEO_ENCODER_HEVC_USAGE_TRANSCODING);
             prop(AMF_VIDEO_ENCODER_HEVC_FRAMESIZE, ::AMFConstructSize(cfg.width, cfg.height));
@@ -316,6 +321,9 @@ struct Amf final : Encoder {
             prop(AMF_VIDEO_ENCODER_AV1_HEADER_INSERTION_MODE, (amf_int64)AMF_VIDEO_ENCODER_AV1_HEADER_INSERTION_MODE_KEY_FRAME_ALIGNED);
             prop(AMF_VIDEO_ENCODER_AV1_PRE_ANALYSIS_ENABLE, false);
             prop(AMF_VIDEO_ENCODER_AV1_QUERY_TIMEOUT, (amf_int64)50);
+            prop(AMF_VIDEO_ENCODER_AV1_OUTPUT_COLOR_PROFILE, (amf_int64)AMF_VIDEO_CONVERTER_COLOR_PROFILE_709);
+            prop(AMF_VIDEO_ENCODER_AV1_OUTPUT_TRANSFER_CHARACTERISTIC, (amf_int64)AMF_COLOR_TRANSFER_CHARACTERISTIC_BT709);
+            prop(AMF_VIDEO_ENCODER_AV1_OUTPUT_COLOR_PRIMARIES, (amf_int64)AMF_COLOR_PRIMARIES_BT709);
         }
         if ((r = enc->Init(amf::AMF_SURFACE_NV12, cfg.width, cfg.height)) != AMF_OK) { setErr(err, len, "AMF encoder Init (%d)", (int)r); return false; }
         return true;
@@ -395,6 +403,9 @@ struct Vpl final : Encoder {
     mfxMemoryInterface* mem = nullptr;
     mfxBitstream bs{};
     std::vector<mfxU8> bsData;
+    uint64_t sinceKey = UINT64_MAX;
+    mfxExtVideoSignalInfo vsi{};
+    mfxExtBuffer* ext[1] = {};   // frames since the last keyframe this side asked for
 
     ~Vpl() override {
         if (session) { MFXVideoENCODE_Close(session); MFXClose(session); }
@@ -446,6 +457,18 @@ struct Vpl final : Encoder {
         p.mfx.GopOptFlag = MFX_GOP_CLOSED;
         p.mfx.IdrInterval = cfg.codec == 0 ? 0 : 1;
         p.IOPattern = MFX_IOPATTERN_IN_VIDEO_MEMORY;
+        // Signal what the converter produces: BT.709, limited range.
+        vsi.Header.BufferId = MFX_EXTBUFF_VIDEO_SIGNAL_INFO;
+        vsi.Header.BufferSz = sizeof(vsi);
+        vsi.VideoFormat = 5;   // unspecified
+        vsi.VideoFullRange = 0;
+        vsi.ColourDescriptionPresent = 1;
+        vsi.ColourPrimaries = 1;
+        vsi.TransferCharacteristics = 1;
+        vsi.MatrixCoefficients = 1;
+        ext[0] = &vsi.Header;
+        p.ExtParam = ext;
+        p.NumExtParam = 1;
         p.AsyncDepth = 1;
         st = MFXVideoENCODE_Query(session, &p, &p);
         if (st < MFX_ERR_NONE) { setErr(err, len, "VPL Query (%d)", (int)st); return false; }
@@ -491,6 +514,10 @@ struct Vpl final : Encoder {
         mfxStatus st = mem->ImportFrameSurface(mem, MFX_SURFACE_COMPONENT_ENCODE, &ext.SurfaceInterface.Header, &surf);
         if (st < MFX_ERR_NONE) { lastError = "ImportFrameSurface " + std::to_string((int)st); return false; }
         surf->Data.TimeStamp = idx;
+        // IdrInterval is only documented for H.264 and HEVC, so keyframes are requested on the GOP schedule here
+        // too: every replay start point is then a real keyframe whatever the runtime does with AV1.
+        if (sinceKey >= cfg.gop_frames) key = true;
+        sinceKey = key ? 1 : sinceKey + 1;
         mfxEncodeCtrl ctrl{};
         if (key) ctrl.FrameType = MFX_FRAMETYPE_I | MFX_FRAMETYPE_IDR | MFX_FRAMETYPE_REF;
         bool had = false;
@@ -509,22 +536,161 @@ struct Vpl final : Encoder {
 struct Pad {
     std::mutex mu;
     IGameInput* gi = nullptr;
-    GameInputCallbackToken devTok = 0, sysTok = 0;
+    GameInputCallbackToken devTok = 0, sysTok = 0, readTok = 0;
     std::vector<IGameInputDevice*> devices;
     std::atomic<uint32_t> system{0};   // bit0 Guide, bit1 Share (from the system-button callback)
+    // Signalled when something the app reacts to changes (a button, a stick crossing the navigation threshold,
+    // a controller arriving or leaving), so the controller thread can sleep instead of polling.
+    std::atomic<HANDLE> wake{nullptr};
+    std::mutex sigMu;
+    IGameInputDevice* sigDev[4] = {};
+    uint32_t sigVal[4] = {};
 };
 Pad g_pad;
 
-void CALLBACK padDeviceCb(GameInputCallbackToken, void*, IGameInputDevice* d, uint64_t, GameInputDeviceStatus cur, GameInputDeviceStatus prev) {
-    std::lock_guard<std::mutex> l(g_pad.mu);
-    const bool now = (cur & GameInputDeviceConnected) != 0, before = (prev & GameInputDeviceConnected) != 0;
-    if (now && !before) {
-        d->AddRef();
-        g_pad.devices.push_back(d);
-    } else if (!now && before) {
-        for (size_t i = 0; i < g_pad.devices.size(); ++i)
-            if (g_pad.devices[i] == d) { d->Release(); g_pad.devices.erase(g_pad.devices.begin() + (ptrdiff_t)i); break; }
+void signalWake() {
+    if (HANDLE h = g_pad.wake.load()) SetEvent(h);
+}
+
+// IrPadState bits, also used for the change signature below.
+enum : uint32_t {
+    IR_A = 1u << 0, IR_B = 1u << 1, IR_X = 1u << 2, IR_Y = 1u << 3,
+    IR_UP = 1u << 4, IR_DOWN = 1u << 5, IR_LEFT = 1u << 6, IR_RIGHT = 1u << 7,
+    IR_LB = 1u << 8, IR_RB = 1u << 9, IR_MENU = 1u << 10, IR_VIEW = 1u << 11,
+    IR_SHARE = 1u << 12, IR_GUIDE = 1u << 13, IR_LS = 1u << 14, IR_RS = 1u << 15,
+};
+
+struct DevState {
+    uint32_t buttons = 0;
+    float lx = 0, ly = 0, lt = 0, rt = 0;
+};
+
+// One device's reading in the app's terms (Xbox-style gamepads, and Sony pads through their raw HID layout).
+DevState readDevice(IGameInputDevice* d, IGameInputReading* r) {
+    DevState o;
+    GameInputGamepadState gs{};
+    const GameInputDeviceInfo* info = d ? d->GetDeviceInfo() : nullptr;
+    const bool sony = info && info->vendorId == 0x054c;
+    if (!sony && r->GetGamepadState(&gs)) {
+        const uint32_t b = gs.buttons;
+        if (b & GameInputGamepadA) o.buttons |= IR_A;
+        if (b & GameInputGamepadB) o.buttons |= IR_B;
+        if (b & GameInputGamepadX) o.buttons |= IR_X;
+        if (b & GameInputGamepadY) o.buttons |= IR_Y;
+        if (b & GameInputGamepadDPadUp) o.buttons |= IR_UP;
+        if (b & GameInputGamepadDPadDown) o.buttons |= IR_DOWN;
+        if (b & GameInputGamepadDPadLeft) o.buttons |= IR_LEFT;
+        if (b & GameInputGamepadDPadRight) o.buttons |= IR_RIGHT;
+        if (b & GameInputGamepadLeftShoulder) o.buttons |= IR_LB;
+        if (b & GameInputGamepadRightShoulder) o.buttons |= IR_RB;
+        if (b & GameInputGamepadMenu) o.buttons |= IR_MENU;
+        if (b & GameInputGamepadView) o.buttons |= IR_VIEW;
+        if (b & GameInputGamepadLeftThumbstick) o.buttons |= IR_LS;
+        if (b & GameInputGamepadRightThumbstick) o.buttons |= IR_RS;
+        o.lx = gs.leftThumbstickX;
+        o.ly = gs.leftThumbstickY;
+        o.lt = gs.leftTrigger;
+        o.rt = gs.rightTrigger;
+        return o;
     }
+    // DualSense / DualShock 4 through raw HID controller state:
+    // b0 Square b1 Cross b2 Circle b3 Triangle b4 L1 b5 R1 b6 L2 b7 R2 b8 Create b9 Options b10 L3 b11 R3 b12 PS b13 Pad
+    bool st[32] = {};
+    uint32_t n = r->GetControllerButtonCount();
+    if (n > 32) n = 32;
+    if (n) r->GetControllerButtonState(n, st);
+    if (sony) {
+        if (st[1]) o.buttons |= IR_A;
+        if (st[2]) o.buttons |= IR_B;
+        if (st[0]) o.buttons |= IR_X;
+        if (st[3]) o.buttons |= IR_Y;
+        if (st[4]) o.buttons |= IR_LB;
+        if (st[5]) o.buttons |= IR_RB;
+        if (st[8]) o.buttons |= IR_SHARE;
+        if (st[9]) o.buttons |= IR_MENU;
+        if (st[10]) o.buttons |= IR_LS;
+        if (st[11]) o.buttons |= IR_RS;
+        if (st[12]) o.buttons |= IR_GUIDE;
+        if (st[13]) o.buttons |= IR_VIEW;
+    }
+    GameInputSwitchPosition sw[2] = {};
+    uint32_t ns = r->GetControllerSwitchCount();
+    if (ns > 2) ns = 2;
+    if (ns) r->GetControllerSwitchState(ns, sw);
+    if (ns) {
+        switch (sw[0]) {
+        case GameInputSwitchUp: o.buttons |= IR_UP; break;
+        case GameInputSwitchUpRight: o.buttons |= IR_UP | IR_RIGHT; break;
+        case GameInputSwitchRight: o.buttons |= IR_RIGHT; break;
+        case GameInputSwitchDownRight: o.buttons |= IR_DOWN | IR_RIGHT; break;
+        case GameInputSwitchDown: o.buttons |= IR_DOWN; break;
+        case GameInputSwitchDownLeft: o.buttons |= IR_DOWN | IR_LEFT; break;
+        case GameInputSwitchLeft: o.buttons |= IR_LEFT; break;
+        case GameInputSwitchUpLeft: o.buttons |= IR_UP | IR_LEFT; break;
+        default: break;
+        }
+    }
+    float ax[8] = {};
+    uint32_t na = r->GetControllerAxisCount();
+    if (na > 8) na = 8;
+    if (na) r->GetControllerAxisState(na, ax);
+    if (na >= 2) {
+        o.lx = ax[0] * 2 - 1;
+        o.ly = -(ax[1] * 2 - 1);
+    }
+    if (sony && na >= 5) {
+        o.lt = ax[3];
+        o.rt = ax[4];
+    }
+    return o;
+}
+
+// What the app can tell apart: the buttons, and each stick axis as left / centre / right (the overlay's
+// navigation threshold is 0.55; 0.5 here so a crossing is never missed).
+uint32_t signatureOf(const DevState& s) {
+    auto q = [](float v) -> uint32_t { return v > 0.5f ? 1u : v < -0.5f ? 2u : 0u; };
+    return s.buttons | (q(s.lx) << 16) | (q(s.ly) << 18);
+}
+
+void CALLBACK padReadingCb(GameInputCallbackToken, void*, IGameInputReading* r, bool) {
+    if (!r) return;
+    IGameInputDevice* d = nullptr;
+    r->GetDevice(&d);
+    const uint32_t sig = signatureOf(readDevice(d, r));
+    bool changed = true;
+    {
+        // Pads that report continuously (a DualSense sends its motion sensors hundreds of times a second) only
+        // wake the app when something it reacts to differs from that pad's last reading.
+        std::lock_guard<std::mutex> l(g_pad.sigMu);
+        int slot = -1, freeSlot = -1;
+        for (int i = 0; i < 4; ++i) {
+            if (g_pad.sigDev[i] == d) slot = i;
+            else if (!g_pad.sigDev[i] && freeSlot < 0) freeSlot = i;
+        }
+        if (slot < 0) slot = freeSlot >= 0 ? freeSlot : 0;
+        if (g_pad.sigDev[slot] == d && g_pad.sigVal[slot] == sig) changed = false;
+        g_pad.sigDev[slot] = d;   // used only as an identity, never dereferenced
+        g_pad.sigVal[slot] = sig;
+    }
+    if (d) d->Release();
+    if (changed) signalWake();
+}
+
+void CALLBACK padDeviceCb(GameInputCallbackToken, void*, IGameInputDevice* d, uint64_t, GameInputDeviceStatus cur, GameInputDeviceStatus prev) {
+    {
+        std::lock_guard<std::mutex> l(g_pad.mu);
+        const bool now = (cur & GameInputDeviceConnected) != 0, before = (prev & GameInputDeviceConnected) != 0;
+        if (now && !before) {
+            d->AddRef();
+            g_pad.devices.push_back(d);
+        } else if (!now && before) {
+            for (size_t i = 0; i < g_pad.devices.size(); ++i)
+                if (g_pad.devices[i] == d) { d->Release(); g_pad.devices.erase(g_pad.devices.begin() + (ptrdiff_t)i); break; }
+            std::lock_guard<std::mutex> s(g_pad.sigMu);
+            for (auto& x : g_pad.sigDev) if (x == d) x = nullptr;
+        }
+    }
+    signalWake();
 }
 
 void CALLBACK padSystemCb(GameInputCallbackToken, void*, IGameInputDevice*, uint64_t, GameInputSystemButtons cur, GameInputSystemButtons) {
@@ -532,6 +698,7 @@ void CALLBACK padSystemCb(GameInputCallbackToken, void*, IGameInputDevice*, uint
     if (cur & GameInputSystemButtonGuide) v |= 1;
     if (cur & GameInputSystemButtonShare) v |= 2;
     g_pad.system.store(v);
+    signalWake();
 }
 
 }  // namespace
@@ -591,16 +758,9 @@ void ir_enc_destroy(void* h) {
 // ---- GameInput ----
 struct IrPadState {
     uint32_t connected;     // number of devices
-    uint32_t buttons;       // IR_PAD_* bits, merged over all devices
+    uint32_t buttons;       // IR_* bits, merged over all devices
     float lx, ly;           // left stick, -1..1 (y up), strongest device
     float lt, rt;           // triggers 0..1
-};
-
-enum : uint32_t {
-    IR_A = 1u << 0, IR_B = 1u << 1, IR_X = 1u << 2, IR_Y = 1u << 3,
-    IR_UP = 1u << 4, IR_DOWN = 1u << 5, IR_LEFT = 1u << 6, IR_RIGHT = 1u << 7,
-    IR_LB = 1u << 8, IR_RB = 1u << 9, IR_MENU = 1u << 10, IR_VIEW = 1u << 11,
-    IR_SHARE = 1u << 12, IR_GUIDE = 1u << 13, IR_LS = 1u << 14, IR_RS = 1u << 15,
 };
 
 int32_t ir_pad_init() {
@@ -620,15 +780,23 @@ int32_t ir_pad_init() {
     return 1;
 }
 
-// Registered after init without holding the lock (the device callback takes it).
-int32_t ir_pad_start() {
+// Registered after init without holding the lock (the device callback takes it). `wake` (an event) is signalled
+// on input changes. Returns 2 when input changes are signalled, 1 when the caller has to poll, 0 on failure.
+int32_t ir_pad_start(HANDLE wake) {
     IGameInput* gi;
     { std::lock_guard<std::mutex> l(g_pad.mu); gi = g_pad.gi; }
     if (!gi) return 0;
+    g_pad.wake.store(wake);
     gi->RegisterDeviceCallback(nullptr, GameInputKindController | GameInputKindGamepad, GameInputDeviceConnected,
                                GameInputBlockingEnumeration, nullptr, padDeviceCb, &g_pad.devTok);
     gi->RegisterSystemButtonCallback(nullptr, GameInputSystemButtonGuide | GameInputSystemButtonShare, nullptr, padSystemCb, &g_pad.sysTok);
-    return 1;
+    // Some GameInput versions don't implement reading callbacks on PC: then the caller polls.
+    GameInputCallbackToken t = 0;
+    HRESULT hr = E_FAIL;
+    if (wake) hr = gi->RegisterReadingCallback(nullptr, GameInputKindController | GameInputKindGamepad, 0.0f, nullptr, padReadingCb, &t);
+    if (FAILED(hr) || !t) return 1;
+    { std::lock_guard<std::mutex> l(g_pad.mu); g_pad.readTok = t; }
+    return 2;
 }
 
 int32_t ir_pad_poll(IrPadState* out) {
@@ -643,82 +811,13 @@ int32_t ir_pad_poll(IrPadState* out) {
     for (IGameInputDevice* d : g_pad.devices) {
         IGameInputReading* r = nullptr;
         if (FAILED(g_pad.gi->GetCurrentReading(GameInputKindController | GameInputKindGamepad, d, &r)) || !r) continue;
-        GameInputGamepadState gs{};
-        const GameInputDeviceInfo* info = d->GetDeviceInfo();
-        const bool sony = info && info->vendorId == 0x054c;
-        if (!sony && r->GetGamepadState(&gs)) {
-            const uint32_t b = gs.buttons;
-            if (b & GameInputGamepadA) out->buttons |= IR_A;
-            if (b & GameInputGamepadB) out->buttons |= IR_B;
-            if (b & GameInputGamepadX) out->buttons |= IR_X;
-            if (b & GameInputGamepadY) out->buttons |= IR_Y;
-            if (b & GameInputGamepadDPadUp) out->buttons |= IR_UP;
-            if (b & GameInputGamepadDPadDown) out->buttons |= IR_DOWN;
-            if (b & GameInputGamepadDPadLeft) out->buttons |= IR_LEFT;
-            if (b & GameInputGamepadDPadRight) out->buttons |= IR_RIGHT;
-            if (b & GameInputGamepadLeftShoulder) out->buttons |= IR_LB;
-            if (b & GameInputGamepadRightShoulder) out->buttons |= IR_RB;
-            if (b & GameInputGamepadMenu) out->buttons |= IR_MENU;
-            if (b & GameInputGamepadView) out->buttons |= IR_VIEW;
-            if (b & GameInputGamepadLeftThumbstick) out->buttons |= IR_LS;
-            if (b & GameInputGamepadRightThumbstick) out->buttons |= IR_RS;
-            const float m = gs.leftThumbstickX * gs.leftThumbstickX + gs.leftThumbstickY * gs.leftThumbstickY;
-            if (m >= best) { best = m; out->lx = gs.leftThumbstickX; out->ly = gs.leftThumbstickY; }
-            if (gs.leftTrigger > out->lt) out->lt = gs.leftTrigger;
-            if (gs.rightTrigger > out->rt) out->rt = gs.rightTrigger;
-        } else {
-            // DualSense / DualShock 4 through raw HID controller state:
-            // b0 Square b1 Cross b2 Circle b3 Triangle b4 L1 b5 R1 b6 L2 b7 R2 b8 Create b9 Options b10 L3 b11 R3 b12 PS b13 Pad
-            bool st[32] = {};
-            uint32_t n = r->GetControllerButtonCount();
-            if (n > 32) n = 32;
-            if (n) r->GetControllerButtonState(n, st);
-            if (sony) {
-                if (st[1]) out->buttons |= IR_A;
-                if (st[2]) out->buttons |= IR_B;
-                if (st[0]) out->buttons |= IR_X;
-                if (st[3]) out->buttons |= IR_Y;
-                if (st[4]) out->buttons |= IR_LB;
-                if (st[5]) out->buttons |= IR_RB;
-                if (st[8]) out->buttons |= IR_SHARE;
-                if (st[9]) out->buttons |= IR_MENU;
-                if (st[10]) out->buttons |= IR_LS;
-                if (st[11]) out->buttons |= IR_RS;
-                if (st[12]) out->buttons |= IR_GUIDE;
-                if (st[13]) out->buttons |= IR_VIEW;
-            }
-            GameInputSwitchPosition sw[2] = {};
-            uint32_t ns = r->GetControllerSwitchCount();
-            if (ns > 2) ns = 2;
-            if (ns) r->GetControllerSwitchState(ns, sw);
-            if (ns) {
-                switch (sw[0]) {
-                case GameInputSwitchUp: out->buttons |= IR_UP; break;
-                case GameInputSwitchUpRight: out->buttons |= IR_UP | IR_RIGHT; break;
-                case GameInputSwitchRight: out->buttons |= IR_RIGHT; break;
-                case GameInputSwitchDownRight: out->buttons |= IR_DOWN | IR_RIGHT; break;
-                case GameInputSwitchDown: out->buttons |= IR_DOWN; break;
-                case GameInputSwitchDownLeft: out->buttons |= IR_DOWN | IR_LEFT; break;
-                case GameInputSwitchLeft: out->buttons |= IR_LEFT; break;
-                case GameInputSwitchUpLeft: out->buttons |= IR_UP | IR_LEFT; break;
-                default: break;
-                }
-            }
-            float ax[8] = {};
-            uint32_t na = r->GetControllerAxisCount();
-            if (na > 8) na = 8;
-            if (na) r->GetControllerAxisState(na, ax);
-            if (na >= 2) {
-                const float x = ax[0] * 2 - 1, y = -(ax[1] * 2 - 1);
-                const float m = x * x + y * y;
-                if (m >= best) { best = m; out->lx = x; out->ly = y; }
-            }
-            if (sony && na >= 5) {
-                if (ax[3] > out->lt) out->lt = ax[3];
-                if (ax[4] > out->rt) out->rt = ax[4];
-            }
-        }
+        const DevState s = readDevice(d, r);
         r->Release();
+        out->buttons |= s.buttons;
+        const float m = s.lx * s.lx + s.ly * s.ly;
+        if (m >= best) { best = m; out->lx = s.lx; out->ly = s.ly; }
+        if (s.lt > out->lt) out->lt = s.lt;
+        if (s.rt > out->rt) out->rt = s.rt;
     }
     return 1;
 }
@@ -733,17 +832,20 @@ void ir_pad_rumble(float low, float high) {
 
 void ir_pad_shutdown() {
     IGameInput* gi;
-    GameInputCallbackToken a, b;
+    GameInputCallbackToken a, b, c;
     {
         std::lock_guard<std::mutex> l(g_pad.mu);
         gi = g_pad.gi;
         a = g_pad.devTok;
         b = g_pad.sysTok;
-        g_pad.devTok = g_pad.sysTok = 0;
+        c = g_pad.readTok;
+        g_pad.devTok = g_pad.sysTok = g_pad.readTok = 0;
     }
     if (!gi) return;
+    if (c) gi->UnregisterCallback(c, 1000000);
     if (b) gi->UnregisterCallback(b, 1000000);
     if (a) gi->UnregisterCallback(a, 1000000);
+    g_pad.wake.store(nullptr);
     std::lock_guard<std::mutex> l(g_pad.mu);
     for (auto* d : g_pad.devices) d->Release();
     g_pad.devices.clear();

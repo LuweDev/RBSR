@@ -99,7 +99,10 @@ fn cat(parts: &[Vec<u8>]) -> Vec<u8> {
 const MATRIX: [u32; 9] = [0x10000, 0, 0, 0, 0x10000, 0, 0, 0, 0x4000_0000];
 
 fn mp4_time() -> u64 {
-    let unix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
     unix + 2_082_844_800
 }
 
@@ -163,12 +166,32 @@ fn stbl(stsd: Vec<u8>, t: &TrackLayout) -> Vec<u8> {
     boxed(b"stbl", &cat(&parts))
 }
 
-fn trak(t: &TrackLayout, movie_ts: u32, handler: &[u8; 4], name: &str, media_header: Vec<u8>, stsd: Vec<u8>, w: u32, h: u32, enabled: bool, alt_group: u16) -> Vec<u8> {
+fn trak(
+    t: &TrackLayout,
+    movie_ts: u32,
+    handler: &[u8; 4],
+    name: &str,
+    media_header: Vec<u8>,
+    stsd: Vec<u8>,
+    w: u32,
+    h: u32,
+    enabled: bool,
+    alt_group: u16,
+) -> Vec<u8> {
     let now = mp4_time();
     let shown_media = t.duration_media.saturating_sub(t.media_skip);
     let movie_dur = shown_media * movie_ts as u64 / t.timescale as u64;
     let mut tk = B::new();
-    tk.u64(now).u64(now).u32(t.id).u32(0).u64(movie_dur + (t.delay_secs * movie_ts as f64).round() as u64).zeros(8).u16(0).u16(alt_group).u16(if handler == b"soun" { 0x0100 } else { 0 }).u16(0);
+    tk.u64(now)
+        .u64(now)
+        .u32(t.id)
+        .u32(0)
+        .u64(movie_dur + (t.delay_secs * movie_ts as f64).round() as u64)
+        .zeros(8)
+        .u16(0)
+        .u16(alt_group)
+        .u16(if handler == b"soun" { 0x0100 } else { 0 })
+        .u16(0);
     for m in MATRIX {
         tk.u32(m);
     }
@@ -183,11 +206,32 @@ fn trak(t: &TrackLayout, movie_ts: u32, handler: &[u8; 4], name: &str, media_hea
     }
     el.u64(movie_dur).u64(t.media_skip).u16(1).u16(0);
     let edts = boxed(b"edts", &full(b"elst", 1, 0, &el.0));
-    let mdhd = full(b"mdhd", 1, 0, &B::new().u64(now).u64(now).u32(t.timescale).u64(t.duration_media).u16(0x55c4).u16(0).0);
+    let mdhd = full(
+        b"mdhd",
+        1,
+        0,
+        &B::new()
+            .u64(now)
+            .u64(now)
+            .u32(t.timescale)
+            .u64(t.duration_media)
+            .u16(0x55c4)
+            .u16(0)
+            .0,
+    );
     let mut hd = B::new();
-    hd.u32(0).bytes(handler).zeros(12).bytes(name.as_bytes()).u8(0);
+    hd.u32(0)
+        .bytes(handler)
+        .zeros(12)
+        .bytes(name.as_bytes())
+        .u8(0);
     let hdlr = full(b"hdlr", 0, 0, &hd.0);
-    let dref = full(b"dref", 0, 0, &cat(&[1u32.to_be_bytes().to_vec(), full(b"url ", 0, 1, &[])]));
+    let dref = full(
+        b"dref",
+        0,
+        0,
+        &cat(&[1u32.to_be_bytes().to_vec(), full(b"url ", 0, 1, &[])]),
+    );
     let dinf = boxed(b"dinf", &dref);
     let minf = boxed(b"minf", &cat(&[media_header, dinf, stbl(stsd, t)]));
     let mdia = boxed(b"mdia", &cat(&[mdhd, hdlr, minf]));
@@ -196,9 +240,17 @@ fn trak(t: &TrackLayout, movie_ts: u32, handler: &[u8; 4], name: &str, media_hea
 
 fn video_stsd(v: &VideoTrack) -> Vec<u8> {
     let mut e = B::new();
-    e.zeros(6).u16(1).zeros(16).u16(v.width as u16).u16(v.height as u16).u32(0x0048_0000).u32(0x0048_0000).u32(0).u16(1);
+    e.zeros(6)
+        .u16(1)
+        .zeros(16)
+        .u16(v.width as u16)
+        .u16(v.height as u16)
+        .u32(0x0048_0000)
+        .u32(0x0048_0000)
+        .u32(0)
+        .u16(1);
     let mut name = [0u8; 32];
-    let n = b"Instant Replay";
+    let n = b"RBSR";
     name[0] = n.len() as u8;
     name[1..=n.len()].copy_from_slice(n);
     e.bytes(&name).u16(0x18).u16(0xffff);
@@ -207,7 +259,10 @@ fn video_stsd(v: &VideoTrack) -> Vec<u8> {
         Codec::H264 => (b"avc1", boxed(b"avcC", &v.config)),
     };
     // colr nclx: BT.709, limited range
-    let colr = boxed(b"colr", &B::new().bytes(b"nclx").u16(1).u16(1).u16(1).u8(0).0);
+    let colr = boxed(
+        b"colr",
+        &B::new().bytes(b"nclx").u16(1).u16(1).u16(1).u8(0).0,
+    );
     let pasp = boxed(b"pasp", &B::new().u32(1).u32(1).0);
     let entry = boxed(kind, &cat(&[e.0, cfg, colr, pasp]));
     full(b"stsd", 0, 0, &cat(&[1u32.to_be_bytes().to_vec(), entry]))
@@ -218,11 +273,24 @@ const ASC: [u8; 2] = [0x11, 0x90];
 
 fn audio_stsd(bitrate: u32) -> Vec<u8> {
     let mut e = B::new();
-    e.zeros(6).u16(1).zeros(8).u16(2).u16(16).u16(0).u16(0).u32(48000 << 16);
+    e.zeros(6)
+        .u16(1)
+        .zeros(8)
+        .u16(2)
+        .u16(16)
+        .u16(0)
+        .u16(0)
+        .u32(48000 << 16);
     // esds
     let dsi = cat(&[vec![0x05, ASC.len() as u8], ASC.to_vec()]);
     let mut dcd = B::new();
-    dcd.u8(0x40).u8(0x15).u8(0).u16(0).u32(bitrate).u32(bitrate).bytes(&dsi);
+    dcd.u8(0x40)
+        .u8(0x15)
+        .u8(0)
+        .u16(0)
+        .u32(bitrate)
+        .u32(bitrate)
+        .bytes(&dsi);
     let dcd = cat(&[vec![0x04, dcd.0.len() as u8], dcd.0]);
     let sl = vec![0x06, 0x01, 0x02];
     let mut es = B::new();
@@ -233,20 +301,42 @@ fn audio_stsd(bitrate: u32) -> Vec<u8> {
     full(b"stsd", 0, 0, &cat(&[1u32.to_be_bytes().to_vec(), entry]))
 }
 
-pub fn write<W: Write>(out: &mut W, v: &VideoTrack, audio: &[AudioTrack], audio_bitrate: u32) -> io::Result<u64> {
+pub fn write<W: Write>(
+    out: &mut W,
+    v: &VideoTrack,
+    audio: &[AudioTrack],
+    audio_bitrate: u32,
+) -> io::Result<u64> {
     const MOVIE_TS: u32 = 1000;
     let vts = v.fps * 1000;
     let vdelta = 1000;
-    let ftyp = boxed(b"ftyp", &B::new().bytes(b"isom").u32(0x200).bytes(b"isom").bytes(b"iso6").bytes(if v.codec == Codec::Av1 { b"av01" } else { b"avc1" }).bytes(b"mp41").0);
+    let ftyp = boxed(
+        b"ftyp",
+        &B::new()
+            .bytes(b"isom")
+            .u32(0x200)
+            .bytes(b"isom")
+            .bytes(b"iso6")
+            .bytes(if v.codec == Codec::Av1 {
+                b"av01"
+            } else {
+                b"avc1"
+            })
+            .bytes(b"mp41")
+            .0,
+    );
 
     // Interleave by time: (time in seconds, track index (0 = video), sample index).
-    let mut order: Vec<(f64, usize, usize)> = Vec::with_capacity(v.samples.len() + audio.iter().map(|a| a.samples.len()).sum::<usize>());
+    let mut order: Vec<(f64, usize, usize)> =
+        Vec::with_capacity(v.samples.len() + audio.iter().map(|a| a.samples.len()).sum::<usize>());
     let mut vt_frames = 0u64;
     for i in 0..v.samples.len() {
         order.push((vt_frames as f64 / v.fps as f64, 0, i));
         vt_frames += v.durs.get(i).copied().unwrap_or(1).max(1) as u64;
     }
-    let vdurs: Vec<u32> = (0..v.samples.len()).map(|i| v.durs.get(i).copied().unwrap_or(1).max(1) * vdelta).collect();
+    let vdurs: Vec<u32> = (0..v.samples.len())
+        .map(|i| v.durs.get(i).copied().unwrap_or(1).max(1) * vdelta)
+        .collect();
     let vskip: u64 = vdurs.iter().take(v.skip as usize).map(|&d| d as u64).sum();
     for (ti, a) in audio.iter().enumerate() {
         for i in 0..a.samples.len() {
@@ -260,10 +350,21 @@ pub fn write<W: Write>(out: &mut W, v: &VideoTrack, audio: &[AudioTrack], audio_
         id: 1,
         timescale: vts,
         delta: vdelta,
-        durs: if vdurs.iter().all(|&d| d == vdelta) { None } else { Some(vdurs) },
+        durs: if vdurs.iter().all(|&d| d == vdelta) {
+            None
+        } else {
+            Some(vdurs)
+        },
         sizes: v.samples.iter().map(|s| s.size).collect(),
         offsets: vec![0; v.samples.len()],
-        keys: Some(v.samples.iter().enumerate().filter(|(_, s)| s.key).map(|(i, _)| i as u32 + 1).collect()),
+        keys: Some(
+            v.samples
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| s.key)
+                .map(|(i, _)| i as u32 + 1)
+                .collect(),
+        ),
         media_skip: vskip,
         delay_secs: 0.0,
         duration_media: vt_frames * vdelta as u64,
@@ -285,9 +386,16 @@ pub fn write<W: Write>(out: &mut W, v: &VideoTrack, audio: &[AudioTrack], audio_
 
     let build_moov = |layouts: &Vec<TrackLayout>| -> Vec<u8> {
         let now = mp4_time();
-        let vdur = (layouts[0].duration_media - layouts[0].media_skip) * MOVIE_TS as u64 / vts as u64;
+        let vdur =
+            (layouts[0].duration_media - layouts[0].media_skip) * MOVIE_TS as u64 / vts as u64;
         let mut mv = B::new();
-        mv.u64(now).u64(now).u32(MOVIE_TS).u64(vdur).u32(0x10000).u16(0x100).zeros(10);
+        mv.u64(now)
+            .u64(now)
+            .u32(MOVIE_TS)
+            .u64(vdur)
+            .u32(0x10000)
+            .u16(0x100)
+            .zeros(10);
         for m in MATRIX {
             mv.u32(m);
         }
@@ -295,27 +403,68 @@ pub fn write<W: Write>(out: &mut W, v: &VideoTrack, audio: &[AudioTrack], audio_
         let mvhd = full(b"mvhd", 1, 0, &mv.0);
         let mut parts = vec![mvhd];
         let vmhd = full(b"vmhd", 0, 1, &B::new().zeros(8).0);
-        parts.push(trak(&layouts[0], MOVIE_TS, b"vide", "Video", vmhd, video_stsd(v), v.width, v.height, true, 0));
+        parts.push(trak(
+            &layouts[0],
+            MOVIE_TS,
+            b"vide",
+            "Video",
+            vmhd,
+            video_stsd(v),
+            v.width,
+            v.height,
+            true,
+            0,
+        ));
         // Media Foundation (Windows players) plays the first audio stream it lists, which is the last audio box,
         // and ignores the enabled flag; so the mix goes last. Other players follow the enabled flag.
         for (ti, a) in audio.iter().enumerate().rev() {
             let smhd = full(b"smhd", 0, 0, &B::new().zeros(4).0);
-            parts.push(trak(&layouts[ti + 1], MOVIE_TS, b"soun", &a.name, smhd, audio_stsd(audio_bitrate), 0, 0, a.enabled, 1));
+            parts.push(trak(
+                &layouts[ti + 1],
+                MOVIE_TS,
+                b"soun",
+                &a.name,
+                smhd,
+                audio_stsd(audio_bitrate),
+                0,
+                0,
+                a.enabled,
+                1,
+            ));
         }
         boxed(b"moov", &cat(&parts))
     };
 
     // The moov size does not depend on the offset values (co64), so compute it once with zeros.
     let moov_len = build_moov(&layouts).len() as u64;
-    let data_len: u64 = order.iter().map(|&(_, t, i)| if t == 0 { v.samples[i].size as u64 } else { audio[t - 1].samples[i].size as u64 }).sum();
+    let data_len: u64 = order
+        .iter()
+        .map(|&(_, t, i)| {
+            if t == 0 {
+                v.samples[i].size as u64
+            } else {
+                audio[t - 1].samples[i].size as u64
+            }
+        })
+        .sum();
     let mdat_hdr = 16u64; // 64-bit size header
     let mut off = ftyp.len() as u64 + moov_len + mdat_hdr;
     for &(_, t, i) in &order {
         layouts[t].offsets[i] = off;
-        off += if t == 0 { v.samples[i].size as u64 } else { audio[t - 1].samples[i].size as u64 };
+        off += if t == 0 {
+            v.samples[i].size as u64
+        } else {
+            audio[t - 1].samples[i].size as u64
+        };
     }
     let moov = build_moov(&layouts);
-    debug_assert_eq!(moov.len() as u64, moov_len);
+    if moov.len() as u64 != moov_len {
+        // Every sample offset depends on this size: writing on would produce a broken file.
+        return Err(io::Error::other(format!(
+            "moov size {} differs from the planned {moov_len}",
+            moov.len()
+        )));
+    }
     out.write_all(&ftyp)?;
     out.write_all(&moov)?;
     out.write_all(&1u32.to_be_bytes())?;
@@ -323,7 +472,11 @@ pub fn write<W: Write>(out: &mut W, v: &VideoTrack, audio: &[AudioTrack], audio_
     out.write_all(&(data_len + mdat_hdr).to_be_bytes())?;
     let mut scratch = Vec::new();
     for &(_, t, i) in &order {
-        let s = if t == 0 { &v.samples[i] } else { &audio[t - 1].samples[i] };
+        let s = if t == 0 {
+            &v.samples[i]
+        } else {
+            &audio[t - 1].samples[i]
+        };
         let bytes: &[u8] = match s.data {
             SampleData::Raw(b) => b,
             SampleData::AnnexB(b) => {
@@ -411,7 +564,7 @@ pub fn av1_seq_header(b: &[u8]) -> Option<Vec<u8>> {
             return None;
         }
         let q0 = p + 1 + ext as usize;
-        let (len, n) = leb128(&b[q0..])?;
+        let (len, n) = leb128(b.get(q0..)?)?;
         let end = q0 + n + len as usize;
         if ty == 1 {
             return Some(b[p..end.min(b.len())].to_vec());
@@ -419,6 +572,74 @@ pub fn av1_seq_header(b: &[u8]) -> Option<Vec<u8>> {
         p = end;
     }
     None
+}
+
+/// Walks the OBUs of a temporal unit: `f(type, whole OBU, payload)` until it returns false.
+fn av1_obus<'a>(b: &'a [u8], mut f: impl FnMut(u8, &'a [u8], &'a [u8]) -> bool) {
+    let mut p = 0;
+    while p < b.len() {
+        let hdr = b[p];
+        let q0 = p + 1 + (hdr & 4 != 0) as usize;
+        let (q, end) = if hdr & 2 == 0 {
+            (q0, b.len())
+        } else {
+            let Some((len, n)) = b.get(q0..).and_then(leb128) else {
+                return;
+            };
+            let Some(end) = usize::try_from(len)
+                .ok()
+                .and_then(|l| (q0 + n).checked_add(l))
+            else {
+                return;
+            };
+            (q0 + n, end)
+        };
+        if q > b.len() || end > b.len() || !f((hdr >> 3) & 15, &b[p..end], &b[q..end]) {
+            return;
+        }
+        p = end;
+    }
+}
+
+/// Whether a temporal unit's first frame is a shown key frame, from its frame header. None if there is no
+/// frame header to read.
+pub fn av1_is_key(b: &[u8]) -> Option<bool> {
+    let mut key = None;
+    av1_obus(b, |ty, _, pl| {
+        if ty == 3 || ty == 6 {
+            // show_existing_frame (1 bit), then frame_type (2 bits, 0 = KEY_FRAME). Video sequences never use
+            // reduced_still_picture_header, which would leave these out.
+            key = pl.first().map(|&x| x & 0x80 == 0 && (x >> 5) & 3 == 0);
+            return false;
+        }
+        true
+    });
+    key
+}
+
+/// The temporal unit with `seq` (a sequence header OBU) put in after its temporal delimiter, for keyframes the
+/// encoder sent without one.
+pub fn av1_with_seq(b: &[u8], seq: &[u8], v: &mut Vec<u8>) {
+    let mut at = 0;
+    av1_obus(b, |ty, o, _| {
+        if ty == 2 {
+            at += o.len();
+        }
+        false
+    });
+    v.clear();
+    v.extend_from_slice(&b[..at]);
+    v.extend_from_slice(seq);
+    v.extend_from_slice(&b[at..]);
+}
+
+pub fn av1_has_seq(b: &[u8]) -> bool {
+    let mut found = false;
+    av1_obus(b, |ty, _, _| {
+        found = ty == 1;
+        !found && ty != 3 && ty != 6
+    });
+    found
 }
 
 struct Bits<'a> {
@@ -440,7 +661,11 @@ impl Bits<'_> {
         while self.get(1) == 0 && lz < 32 {
             lz += 1;
         }
-        if lz >= 32 { u32::MAX } else { self.get(lz) + ((1u32 << lz) - 1) }
+        if lz >= 32 {
+            u32::MAX
+        } else {
+            self.get(lz) + ((1u32 << lz) - 1)
+        }
     }
 }
 
@@ -450,7 +675,10 @@ pub fn av1c(seq: &[u8]) -> Vec<u8> {
     let mut q = 1 + ext as usize;
     let (_, n) = leb128(&seq[q..]).unwrap_or((0, 1));
     q += n;
-    let mut r = Bits { b: &seq[q..], pos: 0 };
+    let mut r = Bits {
+        b: &seq[q..],
+        pos: 0,
+    };
     let profile = r.get(3);
     let _still = r.get(1);
     let reduced = r.get(1);
@@ -495,7 +723,12 @@ pub fn av1c(seq: &[u8]) -> Vec<u8> {
             }
         }
     }
-    let mut v = vec![0x81, ((profile << 5) | level) as u8, ((tier << 7) | (1 << 3) | (1 << 2)) as u8, 0];
+    let mut v = vec![
+        0x81,
+        ((profile << 5) | level) as u8,
+        ((tier << 7) | (1 << 3) | (1 << 2)) as u8,
+        0,
+    ];
     // tier | high_bitdepth=0 | twelve_bit=0 | mono=0 | subsampling_x=1 | subsampling_y=1 | chroma_sample_position=0
     v.extend_from_slice(seq);
     v
@@ -575,14 +808,38 @@ pub fn h264_param_sets(b: &[u8]) -> (Option<&[u8]>, Option<&[u8]>) {
     (sps, pps)
 }
 
+/// Whether an access unit is an IDR picture, from its first slice. None if there is no slice.
+pub fn h264_is_idr(b: &[u8]) -> Option<bool> {
+    let mut idr = None;
+    h264_nals(b, |nal| match nal[0] & 0x1f {
+        5 => {
+            idr = Some(true);
+            false
+        }
+        1..=4 => {
+            idr = Some(false);
+            false
+        }
+        _ => true,
+    });
+    idr
+}
+
 pub fn avcc(sps: &[u8], pps: &[u8]) -> Vec<u8> {
-    let mut v = vec![1, sps.get(1).copied().unwrap_or(100), sps.get(2).copied().unwrap_or(0), sps.get(3).copied().unwrap_or(40), 0xff, 0xe1];
+    let mut v = vec![
+        1,
+        sps.get(1).copied().unwrap_or(100),
+        sps.get(2).copied().unwrap_or(0),
+        sps.get(3).copied().unwrap_or(40),
+        0xff,
+        0xe1,
+    ];
     v.extend_from_slice(&(sps.len() as u16).to_be_bytes());
     v.extend_from_slice(sps);
     v.push(1);
     v.extend_from_slice(&(pps.len() as u16).to_be_bytes());
     v.extend_from_slice(pps);
-    if matches!(sps.get(1), Some(100 | 110 | 122 | 144)) {
+    if matches!(sps.get(1), Some(100 | 110 | 122 | 144 | 244 | 44)) {
         v.extend_from_slice(&[0xfc | 1, 0xf8, 0xf8, 0]);
     }
     v

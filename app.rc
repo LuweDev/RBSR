@@ -12,8 +12,8 @@ BEGIN
   BEGIN
     BLOCK "040904b0"
     BEGIN
-      VALUE "FileDescription", "Instant Replay"
-      VALUE "ProductName", "Instant Replay"
+      VALUE "FileDescription", "RBSR - Rolling Buffer Screen Recorder"
+      VALUE "ProductName", "RBSR - Rolling Buffer Screen Recorder"
       VALUE "FileVersion", "@VER@"
       VALUE "ProductVersion", "@VER@"
       VALUE "LegalCopyright", "GPL-3.0-or-later"

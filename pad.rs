@@ -4,7 +4,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::*};
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, WPARAM};
+use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForSingleObject};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 use crate::config::{PadQuickSave, PadShortcut, Settings};
@@ -20,6 +21,28 @@ struct Shared {
     connected: AtomicBool,
     /// PadShortcut index | PadQuickSave index << 8
     cfg: AtomicU32,
+    /// Auto-reset event the controller thread waits on (0 if it could not be created).
+    wake: usize,
+}
+
+impl Shared {
+    fn signal(&self) {
+        if self.wake != 0 {
+            unsafe {
+                let _ = SetEvent(HANDLE(self.wake as *mut _));
+            }
+        }
+    }
+}
+
+impl Drop for Shared {
+    fn drop(&mut self) {
+        if self.wake != 0 {
+            unsafe {
+                let _ = CloseHandle(HANDLE(self.wake as *mut _));
+            }
+        }
+    }
 }
 
 pub struct PadThread {
@@ -30,17 +53,35 @@ pub struct PadThread {
 static READY: AtomicBool = AtomicBool::new(false);
 
 fn cfg_of(s: &Settings) -> u32 {
-    let a = PadShortcut::ALL.iter().position(|x| *x == s.pad_shortcut).unwrap_or(0) as u32;
-    let b = PadQuickSave::ALL.iter().position(|x| *x == s.pad_quick_save).unwrap_or(0) as u32;
+    let a = PadShortcut::ALL
+        .iter()
+        .position(|x| *x == s.pad_shortcut)
+        .unwrap_or(0) as u32;
+    let b = PadQuickSave::ALL
+        .iter()
+        .position(|x| *x == s.pad_quick_save)
+        .unwrap_or(0) as u32;
     a | (b << 8)
 }
 
 impl PadThread {
     pub fn start(hwnd: HWND, s: &Settings) -> PadThread {
-        let shared = Arc::new(Shared { stop: AtomicBool::new(false), open: AtomicBool::new(false), connected: AtomicBool::new(false), cfg: AtomicU32::new(cfg_of(s)) });
+        let wake = unsafe { CreateEventW(None, false, false, None) }
+            .map(|h| h.0 as usize)
+            .unwrap_or(0);
+        let shared = Arc::new(Shared {
+            stop: AtomicBool::new(false),
+            open: AtomicBool::new(false),
+            connected: AtomicBool::new(false),
+            cfg: AtomicU32::new(cfg_of(s)),
+            wake,
+        });
         let sh = shared.clone();
         let raw = hwnd.0 as usize;
-        let thread = std::thread::Builder::new().name("ir-pad".into()).spawn(move || run(sh, raw)).ok();
+        let thread = std::thread::Builder::new()
+            .name("ir-pad".into())
+            .spawn(move || run(sh, raw))
+            .ok();
         PadThread { shared, thread }
     }
     pub fn configure(&self, s: &Settings) {
@@ -48,12 +89,14 @@ impl PadThread {
     }
     pub fn set_overlay_open(&self, open: bool) {
         self.shared.open.store(open, Relaxed);
+        self.shared.signal();
     }
     pub fn connected(&self) -> bool {
         self.shared.connected.load(Relaxed)
     }
     pub fn stop(&mut self) {
         self.shared.stop.store(true, Relaxed);
+        self.shared.signal();
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
@@ -84,8 +127,14 @@ fn run(sh: Arc<Shared>, hwnd: usize) {
             log!("GameInput not available: controller support off");
             return;
         }
-        ffi::ir_pad_start();
     }
+    // Event mode: the thread sleeps until GameInput reports a change that matters (or a repeat / hold timer is
+    // due), instead of reading the controllers dozens of times a second.
+    let events = unsafe { ffi::ir_pad_start(sh.wake as *mut _) } == 2;
+    log!(
+        "controller input: {}",
+        if events { "event driven" } else { "polling" }
+    );
     READY.store(true, Relaxed);
     let mut prev = 0u32;
     let mut share_at: Option<Instant> = None;
@@ -119,7 +168,11 @@ fn run(sh: Arc<Shared>, hwnd: usize) {
             share_at = Some(now);
             share_used = false;
             hold_fired = false;
-            if quick == PadQuickSave::DoubleTapShare && last_tap.map(|t| now - t < Duration::from_millis(400)).unwrap_or(false) {
+            if quick == PadQuickSave::DoubleTapShare
+                && last_tap
+                    .map(|t| now - t < Duration::from_millis(400))
+                    .unwrap_or(false)
+            {
                 post(hwnd, crate::WM_APP_PADCMD, CMD_QUICK_SAVE, 0);
                 share_used = true;
                 last_tap = None;
@@ -127,18 +180,28 @@ fn run(sh: Arc<Shared>, hwnd: usize) {
         }
         if share {
             let chord = |bit: u32| pressed & bit != 0;
-            if (shortcut == PadShortcut::ShareA && chord(ffi::PAD_A)) || (shortcut == PadShortcut::ShareMenu && chord(ffi::PAD_MENU)) {
+            if (shortcut == PadShortcut::ShareA && chord(ffi::PAD_A))
+                || (shortcut == PadShortcut::ShareMenu && chord(ffi::PAD_MENU))
+            {
                 post(hwnd, crate::WM_APP_PADCMD, CMD_TOGGLE, 0);
                 share_used = true;
             }
-            if (quick == PadQuickSave::ShareY && chord(ffi::PAD_Y)) || (quick == PadQuickSave::ShareB && chord(ffi::PAD_B)) {
+            if (quick == PadQuickSave::ShareY && chord(ffi::PAD_Y))
+                || (quick == PadQuickSave::ShareB && chord(ffi::PAD_B))
+            {
                 post(hwnd, crate::WM_APP_PADCMD, CMD_QUICK_SAVE, 0);
                 share_used = true;
             }
             if pressed & !ffi::PAD_SHARE != 0 {
                 share_used = true;
             }
-            if shortcut == PadShortcut::HoldShare && !share_used && !hold_fired && share_at.map(|t| now - t >= Duration::from_millis(500)).unwrap_or(false) {
+            if shortcut == PadShortcut::HoldShare
+                && !share_used
+                && !hold_fired
+                && share_at
+                    .map(|t| now - t >= Duration::from_millis(500))
+                    .unwrap_or(false)
+            {
                 post(hwnd, crate::WM_APP_PADCMD, CMD_TOGGLE, 0);
                 hold_fired = true;
             }
@@ -147,7 +210,11 @@ fn run(sh: Arc<Shared>, hwnd: usize) {
                 last_tap = Some(now);
             }
         }
-        if shortcut == PadShortcut::ViewMenu && b & ffi::PAD_VIEW != 0 && b & ffi::PAD_MENU != 0 && pressed & (ffi::PAD_VIEW | ffi::PAD_MENU) != 0 {
+        if shortcut == PadShortcut::ViewMenu
+            && b & ffi::PAD_VIEW != 0
+            && b & ffi::PAD_MENU != 0
+            && pressed & (ffi::PAD_VIEW | ffi::PAD_MENU) != 0
+        {
             post(hwnd, crate::WM_APP_PADCMD, CMD_TOGGLE, 0);
             swallow_until_release |= ffi::PAD_MENU | ffi::PAD_VIEW;
         }
@@ -159,7 +226,15 @@ fn run(sh: Arc<Shared>, hwnd: usize) {
         // ---- Overlay navigation.
         if open && !share {
             let edges = pressed & !swallow_until_release;
-            for (bit, code) in [(ffi::PAD_A, o::PAD_A), (ffi::PAD_B, o::PAD_B), (ffi::PAD_X, o::PAD_X), (ffi::PAD_Y, o::PAD_Y), (ffi::PAD_LB, o::PAD_LB), (ffi::PAD_RB, o::PAD_RB), (ffi::PAD_MENU, o::PAD_MENU)] {
+            for (bit, code) in [
+                (ffi::PAD_A, o::PAD_A),
+                (ffi::PAD_B, o::PAD_B),
+                (ffi::PAD_X, o::PAD_X),
+                (ffi::PAD_Y, o::PAD_Y),
+                (ffi::PAD_LB, o::PAD_LB),
+                (ffi::PAD_RB, o::PAD_RB),
+                (ffi::PAD_MENU, o::PAD_MENU),
+            ] {
                 if edges & bit != 0 {
                     post(hwnd, crate::WM_APP_PAD, code as usize, 0);
                 }
@@ -180,7 +255,13 @@ fn run(sh: Arc<Shared>, hwnd: usize) {
                     if now >= next {
                         post(hwnd, crate::WM_APP_PAD, dir as usize, 0);
                         let held = now - first;
-                        let gap = if held > Duration::from_millis(2000) { 35 } else if held > Duration::from_millis(1000) { 60 } else { 95 };
+                        let gap = if held > Duration::from_millis(2000) {
+                            35
+                        } else if held > Duration::from_millis(1000) {
+                            60
+                        } else {
+                            95
+                        };
                         rep = Some((d, now + Duration::from_millis(gap), first));
                     }
                 }
@@ -197,8 +278,38 @@ fn run(sh: Arc<Shared>, hwnd: usize) {
             rep = None;
         }
         prev = b;
-        let wait = if open { 8 } else if connected || share_at.is_some() { 25 } else { 250 };
-        std::thread::sleep(Duration::from_millis(wait));
+        let wait = if events {
+            let due = |at: Instant| {
+                at.saturating_duration_since(now)
+                    .max(Duration::from_millis(1))
+            };
+            if let Some((_, next, _)) = rep {
+                due(next)
+            } else if let (Some(t), false) = (share_at, share_used || hold_fired) {
+                due(t + Duration::from_millis(500))
+            } else if open {
+                Duration::from_millis(250)
+            } else if connected {
+                Duration::from_millis(1000)
+            } else {
+                Duration::from_millis(2000)
+            }
+        } else {
+            Duration::from_millis(if open {
+                8
+            } else if connected || share_at.is_some() {
+                25
+            } else {
+                250
+            })
+        };
+        if events {
+            unsafe {
+                WaitForSingleObject(HANDLE(sh.wake as *mut _), wait.as_millis() as u32);
+            }
+        } else {
+            std::thread::sleep(wait);
+        }
     }
     READY.store(false, Relaxed);
     unsafe { ffi::ir_pad_shutdown() };

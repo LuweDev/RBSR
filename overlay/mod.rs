@@ -9,7 +9,10 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use egui::{Color32, Event, Id, LayerId, Modifiers, Order, PointerButton, Pos2, Rect, Shape, Stroke, pos2, vec2};
+use egui::{
+    Color32, Event, Id, LayerId, Modifiers, Order, PointerButton, Pos2, Rect, Shape, Stroke, pos2,
+    vec2,
+};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::DirectComposition::*;
@@ -87,14 +90,33 @@ unsafe extern "system" fn kb_hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
             let vk = k.vkCode;
             let swallow = HOOK
                 .try_with(|h| {
-                    let Ok(mut h) = h.try_borrow_mut() else { return false };
+                    let Ok(mut h) = h.try_borrow_mut() else {
+                        return false;
+                    };
                     if !h.open || h.passive || injected || !down {
                         return false; // key-ups always reach the game so nothing sticks
                     }
                     let mods = mods_now();
                     // Never block the system's own shortcuts.
-                    let is_mod = matches!(VIRTUAL_KEY(vk as u16), VK_LWIN | VK_RWIN | VK_MENU | VK_LMENU | VK_RMENU | VK_CONTROL | VK_LCONTROL | VK_RCONTROL | VK_SHIFT | VK_LSHIFT | VK_RSHIFT);
-                    if is_mod || mods & 8 != 0 || (mods & 1 != 0 && (vk == VK_TAB.0 as u32 || vk == VK_ESCAPE.0 as u32)) || (mods & 6 == 6 && vk == VK_ESCAPE.0 as u32) {
+                    let is_mod = matches!(
+                        VIRTUAL_KEY(vk as u16),
+                        VK_LWIN
+                            | VK_RWIN
+                            | VK_MENU
+                            | VK_LMENU
+                            | VK_RMENU
+                            | VK_CONTROL
+                            | VK_LCONTROL
+                            | VK_RCONTROL
+                            | VK_SHIFT
+                            | VK_LSHIFT
+                            | VK_RSHIFT
+                    );
+                    if is_mod
+                        || mods & 8 != 0
+                        || (mods & 1 != 0 && (vk == VK_TAB.0 as u32 || vk == VK_ESCAPE.0 as u32))
+                        || (mods & 6 == 6 && vk == VK_ESCAPE.0 as u32)
+                    {
                         return false;
                     }
                     h.events.push(HookEv::Key { vk, mods });
@@ -113,11 +135,14 @@ unsafe extern "system" fn mouse_hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT
     unsafe {
         if code == HC_ACTION as i32 {
             let m = &*(l.0 as *const MSLLHOOKSTRUCT);
-            let injected = m.flags & (LLMHF_INJECTED | LLMHF_LOWER_IL_INJECTED) != 0 && !crate::util::test_mode();
+            let injected = m.flags & (LLMHF_INJECTED | LLMHF_LOWER_IL_INJECTED) != 0
+                && !crate::util::test_mode();
             let msg = w.0 as u32;
             let swallow = HOOK
                 .try_with(|h| {
-                    let Ok(mut h) = h.try_borrow_mut() else { return false };
+                    let Ok(mut h) = h.try_borrow_mut() else {
+                        return false;
+                    };
                     if !h.open || h.passive || injected {
                         return false;
                     }
@@ -131,26 +156,52 @@ unsafe extern "system" fn mouse_hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT
                                 // The cursor was showing, so the game isn't using the mouse to look around: let
                                 // Windows move its own cursor (exact feel, its own acceleration) and follow it.
                                 let b = h.bounds;
-                                h.outside = m.pt.x < b.left || m.pt.x >= b.right || m.pt.y < b.top || m.pt.y >= b.bottom;
-                                h.pointer = (m.pt.x.clamp(b.left, b.right - 1) as f64, m.pt.y.clamp(b.top, b.bottom - 1) as f64);
+                                h.outside = m.pt.x < b.left
+                                    || m.pt.x >= b.right
+                                    || m.pt.y < b.top
+                                    || m.pt.y >= b.bottom;
+                                h.pointer = (
+                                    m.pt.x.clamp(b.left, b.right - 1) as f64,
+                                    m.pt.y.clamp(b.top, b.bottom - 1) as f64,
+                                );
                                 h.events.push(HookEv::Move);
                                 return false;
                             }
                             let mut cur = POINT::default();
                             let _ = GetCursorPos(&mut cur);
                             let b = h.bounds;
-                            h.pointer.0 = (h.pointer.0 + (m.pt.x - cur.x) as f64).clamp(b.left as f64, (b.right - 1) as f64);
-                            h.pointer.1 = (h.pointer.1 + (m.pt.y - cur.y) as f64).clamp(b.top as f64, (b.bottom - 1) as f64);
+                            h.pointer.0 = (h.pointer.0 + (m.pt.x - cur.x) as f64)
+                                .clamp(b.left as f64, (b.right - 1) as f64);
+                            h.pointer.1 = (h.pointer.1 + (m.pt.y - cur.y) as f64)
+                                .clamp(b.top as f64, (b.bottom - 1) as f64);
                             h.events.push(HookEv::Move);
                             true
                         }
                         WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN => {
-                            h.events.push(HookEv::Button { btn: if msg == WM_LBUTTONDOWN { 0 } else if msg == WM_RBUTTONDOWN { 1 } else { 2 }, down: true });
+                            h.events.push(HookEv::Button {
+                                btn: if msg == WM_LBUTTONDOWN {
+                                    0
+                                } else if msg == WM_RBUTTONDOWN {
+                                    1
+                                } else {
+                                    2
+                                },
+                                down: true,
+                            });
                             true
                         }
                         WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP => {
                             // Let ups through too (the game never saw the down) except ours: harmless either way.
-                            h.events.push(HookEv::Button { btn: if msg == WM_LBUTTONUP { 0 } else if msg == WM_RBUTTONUP { 1 } else { 2 }, down: false });
+                            h.events.push(HookEv::Button {
+                                btn: if msg == WM_LBUTTONUP {
+                                    0
+                                } else if msg == WM_RBUTTONUP {
+                                    1
+                                } else {
+                                    2
+                                },
+                                down: false,
+                            });
                             false
                         }
                         WM_MOUSEWHEEL => {
@@ -189,8 +240,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
             WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
             WM_NCHITTEST => LRESULT(HTCLIENT as isize),
             WM_SETCURSOR => {
-                let follow = HOOK.try_with(|h| h.try_borrow().map(|h| h.follow).unwrap_or(false)).unwrap_or(false);
-                SetCursor(if follow { LoadCursorW(None, IDC_ARROW).ok() } else { None });
+                let follow = HOOK
+                    .try_with(|h| h.try_borrow().map(|h| h.follow).unwrap_or(false))
+                    .unwrap_or(false);
+                SetCursor(if follow {
+                    LoadCursorW(None, IDC_ARROW).ok()
+                } else {
+                    None
+                });
                 LRESULT(1)
             }
             WM_ERASEBKGND => LRESULT(1),
@@ -203,7 +260,13 @@ fn register_class() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| unsafe {
         let hinst = GetModuleHandleW(None).unwrap_or_default();
-        let wc = WNDCLASSEXW { cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32, lpfnWndProc: Some(wndproc), hInstance: hinst.into(), lpszClassName: CLASS, ..Default::default() };
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(wndproc),
+            hInstance: hinst.into(),
+            lpszClassName: CLASS,
+            ..Default::default()
+        };
         RegisterClassExW(&wc);
     });
 }
@@ -225,25 +288,43 @@ fn setup_egui(ctx: &egui::Context) {
     use std::sync::Arc;
     let mut fonts = FontDefinitions::default();
     if let Some(b) = load_font(&["segoeui.ttf"]) {
-        fonts.font_data.insert("segoe".into(), Arc::new(FontData::from_owned(b)));
-        fonts.families.get_mut(&FontFamily::Proportional).unwrap().insert(0, "segoe".into());
+        fonts
+            .font_data
+            .insert("segoe".into(), Arc::new(FontData::from_owned(b)));
+        fonts
+            .families
+            .get_mut(&FontFamily::Proportional)
+            .unwrap()
+            .insert(0, "segoe".into());
     }
     let mut semi = vec![];
     if let Some(b) = load_font(&["seguisb.ttf", "segoeuib.ttf"]) {
-        fonts.font_data.insert("segoe-semibold".into(), Arc::new(FontData::from_owned(b)));
+        fonts
+            .font_data
+            .insert("segoe-semibold".into(), Arc::new(FontData::from_owned(b)));
         semi.push("segoe-semibold".to_string());
     }
     // Symbols (Ⓐ, ◀) not in Segoe UI come from Segoe UI Symbol, then egui's own fonts.
     if let Some(b) = load_font(&["seguisym.ttf"]) {
-        fonts.font_data.insert("segoe-sym".into(), Arc::new(FontData::from_owned(b)));
-        fonts.families.get_mut(&FontFamily::Proportional).unwrap().insert(1, "segoe-sym".into());
+        fonts
+            .font_data
+            .insert("segoe-sym".into(), Arc::new(FontData::from_owned(b)));
+        fonts
+            .families
+            .get_mut(&FontFamily::Proportional)
+            .unwrap()
+            .insert(1, "segoe-sym".into());
         semi.push("segoe-sym".into());
     }
     semi.extend(fonts.families[&FontFamily::Proportional].iter().cloned());
-    fonts.families.insert(FontFamily::Name("semibold".into()), semi);
+    fonts
+        .families
+        .insert(FontFamily::Name("semibold".into()), semi);
     let mut ic = vec![];
     if let Some(b) = load_font(&["SegoeIcons.ttf", "segmdl2.ttf"]) {
-        fonts.font_data.insert("icons".into(), Arc::new(FontData::from_owned(b)));
+        fonts
+            .font_data
+            .insert("icons".into(), Arc::new(FontData::from_owned(b)));
         ic.push("icons".to_string());
     }
     ic.extend(fonts.families[&FontFamily::Proportional].iter().cloned());
@@ -295,10 +376,18 @@ pub struct Overlay {
 const PLAYER_TEX: u64 = 1;
 
 impl Overlay {
-    pub fn open(monitor: HMONITOR, settings: &Settings, status: Status, pad_connected: bool) -> Result<Overlay> {
+    pub fn open(
+        monitor: HMONITOR,
+        settings: &Settings,
+        status: Status,
+        pad_connected: bool,
+    ) -> Result<Overlay> {
         register_class();
         unsafe {
-            let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+            let mut mi = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
             let _ = GetMonitorInfoW(monitor, &mut mi);
             let rc = mi.rcMonitor;
             let (w, h) = ((rc.right - rc.left) as u32, (rc.bottom - rc.top) as u32);
@@ -306,16 +395,38 @@ impl Overlay {
             let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
             // Scale with the display but keep the layout comfortable on small and 4K screens alike.
             // (Height alone would make a portrait screen far too narrow, so the width caps it.)
-            let ppp = (dx as f32 / 96.0).max((h as f32 / 1200.0).min(w as f32 / 1920.0)).clamp(0.75, 3.0);
+            let ppp = (dx as f32 / 96.0)
+                .max((h as f32 / 1200.0).min(w as f32 / 1920.0))
+                .clamp(0.75, 3.0);
 
-            log!("overlay: {}x{} at ({}, {}), scale {:.2}", w, h, rc.left, rc.top, ppp);
+            log!(
+                "overlay: {}x{} at ({}, {}), scale {:.2}",
+                w,
+                h,
+                rc.left,
+                rc.top,
+                ppp
+            );
             let takes_focus = settings.overlay_takes_focus;
             let mut ex = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP;
             if !takes_focus {
                 ex |= WS_EX_NOACTIVATE;
             }
             let hinst = GetModuleHandleW(None)?;
-            let hwnd = CreateWindowExW(ex, CLASS, w!("Instant Replay"), WS_POPUP, rc.left, rc.top, w as i32, h as i32, None, None, Some(hinst.into()), None)?;
+            let hwnd = CreateWindowExW(
+                ex,
+                CLASS,
+                w!("RBSR - Rolling Buffer Screen Recorder"),
+                WS_POPUP,
+                rc.left,
+                rc.top,
+                w as i32,
+                h as i32,
+                None,
+                None,
+                Some(hinst.into()),
+                None,
+            )?;
             if !crate::util::test_mode() && !settings.overlay_in_recordings {
                 let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
             }
@@ -329,7 +440,10 @@ impl Overlay {
                 Width: w,
                 Height: h,
                 Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
                 BufferCount: 2,
                 Scaling: DXGI_SCALING_STRETCH,
@@ -351,14 +465,24 @@ impl Overlay {
             setup_egui(&egui);
 
             let prev_foreground = GetForegroundWindow();
-            let _ = ShowWindow(hwnd, if takes_focus { SW_SHOW } else { SW_SHOWNOACTIVATE });
+            let _ = ShowWindow(
+                hwnd,
+                if takes_focus {
+                    SW_SHOW
+                } else {
+                    SW_SHOWNOACTIVATE
+                },
+            );
             if takes_focus {
                 let _ = SetForegroundWindow(hwnd);
             }
 
             let mut cur = POINT::default();
             let _ = GetCursorPos(&mut cur);
-            let mut ci = CURSORINFO { cbSize: std::mem::size_of::<CURSORINFO>() as u32, ..Default::default() };
+            let mut ci = CURSORINFO {
+                cbSize: std::mem::size_of::<CURSORINFO>() as u32,
+                ..Default::default()
+            };
             let showing = GetCursorInfo(&mut ci).is_ok() && ci.flags.0 & CURSOR_SHOWING.0 != 0;
             // Only draw our own cursor over a fullscreen app that hid its cursor (mouse-look games).
             let follow = showing || !fullscreen_front(prev_foreground);
@@ -378,12 +502,19 @@ impl Overlay {
                 hs.passive = false;
                 hs.events.clear();
                 hs.bounds = rc;
-                hs.pointer = ((cur.x.clamp(rc.left, rc.right - 1)) as f64, (cur.y.clamp(rc.top, rc.bottom - 1)) as f64);
+                hs.pointer = (
+                    (cur.x.clamp(rc.left, rc.right - 1)) as f64,
+                    (cur.y.clamp(rc.top, rc.bottom - 1)) as f64,
+                );
                 hs.follow = follow;
-                hs.outside = !(cur.x >= rc.left && cur.x < rc.right && cur.y >= rc.top && cur.y < rc.bottom);
+                hs.outside =
+                    !(cur.x >= rc.left && cur.x < rc.right && cur.y >= rc.top && cur.y < rc.bottom);
             });
-            let kb_hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(kb_hook), Some(hinst.into()), 0).unwrap_or_default();
-            let mouse_hook = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook), Some(hinst.into()), 0).unwrap_or_default();
+            let kb_hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(kb_hook), Some(hinst.into()), 0)
+                .unwrap_or_default();
+            let mouse_hook =
+                SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook), Some(hinst.into()), 0)
+                    .unwrap_or_default();
 
             let mut ui = UiState::new(settings.clone(), status);
             ui.native = (w, h);
@@ -472,7 +603,10 @@ impl Overlay {
         if evs.is_empty() {
             return;
         }
-        let pos = pos2((ptr.0 as f32 - self.origin.0 as f32) / self.ppp, (ptr.1 as f32 - self.origin.1 as f32) / self.ppp);
+        let pos = pos2(
+            (ptr.0 as f32 - self.origin.0 as f32) / self.ppp,
+            (ptr.1 as f32 - self.origin.1 as f32) / self.ppp,
+        );
         for e in evs {
             match e {
                 HookEv::Key { vk, mods } => {
@@ -490,7 +624,12 @@ impl Overlay {
                         continue;
                     }
                     if hotkey_save.vk == vk && hotkey_save.mods == mods {
-                        out.push(Action::Save(self.ui.dur.min(self.ui.status.buffered_secs.floor()).max(1.0)));
+                        out.push(Action::Save(
+                            self.ui
+                                .dur
+                                .min(self.ui.status.buffered_secs.floor())
+                                .max(1.0),
+                        ));
                         continue;
                     }
                     let p = &mut self.pending;
@@ -525,10 +664,21 @@ impl Overlay {
                     if btn == 1 && down {
                         self.pending.back = true; // right click = back
                     }
-                    self.events.push(Event::PointerButton { pos, button, pressed: down, modifiers: Modifiers::NONE });
+                    self.events.push(Event::PointerButton {
+                        pos,
+                        button,
+                        pressed: down,
+                        modifiers: Modifiers::NONE,
+                    });
                 }
                 HookEv::Wheel(d) => {
-                    self.events.push(Event::MouseWheel { unit: egui::MouseWheelUnit::Line, delta: vec2(0.0, d), phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Unknown, modifiers: Modifiers::NONE });
+                    self.events.push(Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Line,
+                        delta: vec2(0.0, d),
+                        phase: egui::TouchPhase::Move,
+                        source: egui::MouseWheelSource::Unknown,
+                        modifiers: Modifiers::NONE,
+                    });
                 }
             }
         }
@@ -550,7 +700,10 @@ impl Overlay {
     /// Draws a frame if one is due. Returns the actions the app must carry out.
     pub fn frame(&mut self, status: Option<Status>) -> Vec<Action> {
         let mut out = Vec::new();
-        let (hk_o, hk_s) = (self.ui.settings.hotkey_overlay, self.ui.settings.hotkey_save);
+        let (hk_o, hk_s) = (
+            self.ui.settings.hotkey_overlay,
+            self.ui.settings.hotkey_save,
+        );
         self.drain_hooks(hk_o, hk_s, &mut out);
         let now = Instant::now();
         if let Some(s) = status {
@@ -575,7 +728,13 @@ impl Overlay {
             p.update();
             if let Some((_, srv, w, h)) = &p.texture {
                 self.painter.user.insert(PLAYER_TEX, srv.clone());
-                let pv = self.ui.player.get_or_insert(ui::PlayerView { tex: None, time: 0.0, duration: 0.0, playing: true, muted: false });
+                let pv = self.ui.player.get_or_insert(ui::PlayerView {
+                    tex: None,
+                    time: 0.0,
+                    duration: 0.0,
+                    playing: true,
+                    muted: false,
+                });
                 pv.tex = Some((PLAYER_TEX, *w, *h));
             }
             if let Some(pv) = &mut self.ui.player {
@@ -584,43 +743,86 @@ impl Overlay {
                 pv.playing = p.playing();
                 pv.muted = p.muted();
             } else {
-                self.ui.player = Some(ui::PlayerView { tex: None, time: p.time(), duration: p.duration(), playing: p.playing(), muted: p.muted() });
+                self.ui.player = Some(ui::PlayerView {
+                    tex: None,
+                    time: p.time(),
+                    duration: p.duration(),
+                    playing: p.playing(),
+                    muted: p.muted(),
+                });
             }
         }
 
         let input = std::mem::take(&mut self.pending);
         self.nav.begin(input);
 
-        let screen = Rect::from_min_size(Pos2::ZERO, vec2(self.width as f32 / self.ppp, self.height as f32 / self.ppp));
-        let mut raw = egui::RawInput { screen_rect: Some(screen), time: Some(self.start.elapsed().as_secs_f64()), focused: true, events: std::mem::take(&mut self.events), ..Default::default() };
-        raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(self.ppp);
+        let screen = Rect::from_min_size(
+            Pos2::ZERO,
+            vec2(self.width as f32 / self.ppp, self.height as f32 / self.ppp),
+        );
+        let mut raw = egui::RawInput {
+            screen_rect: Some(screen),
+            time: Some(self.start.elapsed().as_secs_f64()),
+            focused: true,
+            events: std::mem::take(&mut self.events),
+            ..Default::default()
+        };
+        raw.viewports
+            .entry(egui::ViewportId::ROOT)
+            .or_default()
+            .native_pixels_per_point = Some(self.ppp);
         raw.max_texture_side = Some(8192);
 
         let (ui_state, nav) = (&mut self.ui, &mut self.nav);
         let pointer_seen = self.pointer_seen;
         let follow = self.follow;
         let ptr = HOOK.with(|h| h.borrow().pointer);
-        let ptr = pos2((ptr.0 as f32 - self.origin.0 as f32) / self.ppp, (ptr.1 as f32 - self.origin.1 as f32) / self.ppp);
+        let ptr = pos2(
+            (ptr.0 as f32 - self.origin.0 as f32) / self.ppp,
+            (ptr.1 as f32 - self.origin.1 as f32) / self.ppp,
+        );
         let mut full = self.egui.run_pass(raw, |ctx| {
             ui::draw(ctx, ui_state, nav);
             if pointer_seen && !nav.keyboard_mode && !follow {
                 draw_cursor(ctx, ptr);
             }
         });
-        let prims = self.egui.tessellate(std::mem::take(&mut full.shapes), full.pixels_per_point);
+        let prims = self
+            .egui
+            .tessellate(std::mem::take(&mut full.shapes), full.pixels_per_point);
         unsafe {
-            if let Err(e) = self.painter.paint(&self.rtv, self.width, self.height, self.ppp, &prims, &full.textures_delta) {
+            if let Err(e) = self.painter.paint(
+                &self.rtv,
+                self.width,
+                self.height,
+                self.ppp,
+                &prims,
+                &full.textures_delta,
+            ) {
                 log!("overlay paint failed: {e}");
             }
             full.textures_delta.clear();
             let hr = self.swap.Present(1, DXGI_PRESENT(0));
             if self.frames < 3 || hr.is_err() {
-                log!("overlay frame {} present {:?}, {} prims", self.frames, hr, prims.len());
+                log!(
+                    "overlay frame {} present {:?}, {} prims",
+                    self.frames,
+                    hr,
+                    prims.len()
+                );
             }
             self.frames += 1;
         }
-        let delay = full.viewport_output.get(&egui::ViewportId::ROOT).map(|v| v.repaint_delay).unwrap_or(Duration::MAX);
-        self.next_frame = if delay < Duration::from_secs(5) { Some(now + delay.max(Duration::from_millis(8))) } else { None };
+        let delay = full
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .map(|v| v.repaint_delay)
+            .unwrap_or(Duration::MAX);
+        self.next_frame = if delay < Duration::from_secs(5) {
+            Some(now + delay.max(Duration::from_millis(8)))
+        } else {
+            None
+        };
         if self.nav.deferred.is_some() {
             self.next_frame = Some(now);
         }
@@ -681,7 +883,14 @@ impl Overlay {
                 Action::OpenFolder => library::open_folder(&self.ui.settings.save_dir),
                 Action::RequestApps => {
                     let mut list = crate::detect::audio_app_candidates();
-                    list.retain(|(exe, _)| !self.ui.settings.extra_apps.iter().any(|a| a.eq_ignore_ascii_case(exe)));
+                    list.retain(|(exe, _)| {
+                        !self
+                            .ui
+                            .settings
+                            .extra_apps
+                            .iter()
+                            .any(|a| a.eq_ignore_ascii_case(exe))
+                    });
                     self.ui.app_picker = Some(list);
                     self.nav.reset(Some(Id::unique(("pick", 0usize))));
                 }
@@ -703,7 +912,12 @@ impl Overlay {
         }
     }
 
-    fn upload_bgra(&self, px: &[u8], w: u32, h: u32) -> Result<(ID3D11Texture2D, ID3D11ShaderResourceView)> {
+    fn upload_bgra(
+        &self,
+        px: &[u8],
+        w: u32,
+        h: u32,
+    ) -> Result<(ID3D11Texture2D, ID3D11ShaderResourceView)> {
         unsafe {
             let d = D3D11_TEXTURE2D_DESC {
                 Width: w,
@@ -711,17 +925,25 @@ impl Overlay {
                 MipLevels: 1,
                 ArraySize: 1,
                 Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
                 Usage: D3D11_USAGE_IMMUTABLE,
                 BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
                 ..Default::default()
             };
-            let init = D3D11_SUBRESOURCE_DATA { pSysMem: px.as_ptr() as *const _, SysMemPitch: w * 4, SysMemSlicePitch: 0 };
+            let init = D3D11_SUBRESOURCE_DATA {
+                pSysMem: px.as_ptr() as *const _,
+                SysMemPitch: w * 4,
+                SysMemSlicePitch: 0,
+            };
             let mut tex = None;
             self.dev.CreateTexture2D(&d, Some(&init), Some(&mut tex))?;
             let tex = tex.unwrap();
             let mut srv = None;
-            self.dev.CreateShaderResourceView(&tex, None, Some(&mut srv))?;
+            self.dev
+                .CreateShaderResourceView(&tex, None, Some(&mut srv))?;
             Ok((tex, srv.unwrap()))
         }
     }
@@ -767,8 +989,17 @@ fn make_rtv(dev: &ID3D11Device, swap: &IDXGISwapChain1) -> Result<ID3D11RenderTa
 
 fn draw_cursor(ctx: &egui::Context, p: Pos2) {
     let painter = ctx.layer_painter(LayerId::new(Order::Tooltip, Id::unique("cursor")));
-    let pts = vec![p, p + vec2(0.0, 17.0), p + vec2(4.5, 13.0), p + vec2(12.0, 12.0)];
-    painter.add(Shape::convex_polygon(pts.clone(), Color32::WHITE, Stroke::NONE));
+    let pts = vec![
+        p,
+        p + vec2(0.0, 17.0),
+        p + vec2(4.5, 13.0),
+        p + vec2(12.0, 12.0),
+    ];
+    painter.add(Shape::convex_polygon(
+        pts.clone(),
+        Color32::WHITE,
+        Stroke::NONE,
+    ));
     painter.add(Shape::closed_line(pts, Stroke::new(1.2, Color32::BLACK)));
 }
 
@@ -801,7 +1032,10 @@ fn fullscreen_front(w: HWND) -> bool {
         if GetWindowRect(w, &mut wr).is_err() {
             return false;
         }
-        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
         if !GetMonitorInfoW(MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool() {
             return false;
         }

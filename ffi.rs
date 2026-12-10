@@ -17,7 +17,13 @@ pub struct IrEncConfig {
     pub quality: i32,
 }
 
-pub type IrPacketFn = unsafe extern "C" fn(user: *mut c_void, data: *const u8, size: usize, keyframe: i32, frame_idx: u64);
+pub type IrPacketFn = unsafe extern "C" fn(
+    user: *mut c_void,
+    data: *const u8,
+    size: usize,
+    keyframe: i32,
+    frame_idx: u64,
+);
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -64,7 +70,8 @@ unsafe extern "C" {
     pub fn ir_enc_destroy(h: *mut c_void);
 
     pub fn ir_pad_init() -> i32;
-    pub fn ir_pad_start() -> i32;
+    /// 2: `wake` is signalled on input changes, 1: the caller has to poll, 0: failed.
+    pub fn ir_pad_start(wake: *mut c_void) -> i32;
     pub fn ir_pad_poll(out: *mut IrPadState) -> i32;
     pub fn ir_pad_rumble(low: f32, high: f32);
     pub fn ir_pad_shutdown();

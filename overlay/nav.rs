@@ -22,8 +22,8 @@ pub struct NavInput {
     pub dir: Option<Dir>,
     pub activate: bool,
     pub back: bool,
-    pub page: i32, // LB/RB, PgUp/PgDn
-    pub alt: bool, // X / Delete
+    pub page: i32,  // LB/RB, PgUp/PgDn
+    pub alt: bool,  // X / Delete
     pub alt2: bool, // Y
     pub menu: bool, // Menu / Start
 }
@@ -45,7 +45,18 @@ pub struct Nav {
 
 impl Nav {
     pub fn new() -> Nav {
-        Nav { focus: None, items: Vec::new(), prev: Vec::new(), input: NavInput::default(), adjust: 0, keyboard_mode: true, default_focus: None, deferred: None, stale: false, prev_focus: None }
+        Nav {
+            focus: None,
+            items: Vec::new(),
+            prev: Vec::new(),
+            input: NavInput::default(),
+            adjust: 0,
+            keyboard_mode: true,
+            default_focus: None,
+            deferred: None,
+            stale: false,
+            prev_focus: None,
+        }
     }
 
     /// Call before drawing a frame with this frame's input.
@@ -67,7 +78,10 @@ impl Nav {
             }
         }
         if self.focus.is_none() {
-            self.focus = self.default_focus.filter(|d| self.prev.is_empty() || self.prev.iter().any(|i| i.0 == *d)).or_else(|| self.prev.first().map(|i| i.0));
+            self.focus = self
+                .default_focus
+                .filter(|d| self.prev.is_empty() || self.prev.iter().any(|i| i.0 == *d))
+                .or_else(|| self.prev.first().map(|i| i.0));
         }
         self.prev_focus = self.focus;
         let mut dir = input.dir.or(self.deferred.take());
@@ -76,7 +90,9 @@ impl Nav {
             self.deferred = dir.take();
         }
         if let Some(d) = dir {
-            let cur = self.focus.and_then(|f| self.prev.iter().find(|i| i.0 == f).copied());
+            let cur = self
+                .focus
+                .and_then(|f| self.prev.iter().find(|i| i.0 == f).copied());
             match cur {
                 Some((_, _, Kind::Adjust)) if matches!(d, Dir::Left | Dir::Right) => {
                     self.adjust = if d == Dir::Left { -1 } else { 1 };

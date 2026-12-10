@@ -90,6 +90,8 @@ struct CapState {
     winrt_dev: IDirect3DDevice,
     pool: Option<Direct3D11CaptureFramePool>,
     session: Option<GraphicsCaptureSession>,
+    /// Kept alive for its Closed event.
+    item: Option<GraphicsCaptureItem>,
     stopped: bool,
 }
 
@@ -107,6 +109,8 @@ pub struct Shared {
     pts_anchor: AtomicI64,
     latency: AtomicI64,
     period: i64,
+    /// Slot index of the newest keyframe the encoder produced (read from its output).
+    last_key_idx: AtomicI64,
 }
 
 // CapState's D3D/WinRT objects are only used under the mutex; the D3D device is multithread-protected.
@@ -127,7 +131,11 @@ pub struct VideoPipeline {
 fn capture_format(hdr: bool) -> DirectXPixelFormat {
     // On an SDR display the composed image is 8-bit anyway: FP16 would only double the copy the compositor makes for
     // every delivered frame and the bandwidth the converter reads.
-    if hdr { DirectXPixelFormat::R16G16B16A16Float } else { DirectXPixelFormat::B8G8R8A8UIntNormalized }
+    if hdr {
+        DirectXPixelFormat::R16G16B16A16Float
+    } else {
+        DirectXPixelFormat::B8G8R8A8UIntNormalized
+    }
 }
 
 fn monitor_of(t: Target) -> HMONITOR {
@@ -156,8 +164,13 @@ fn create_item(t: Target) -> Result<GraphicsCaptureItem> {
 
 /// Asks once for borderless capture (no yellow frame). Blocking; call off the UI thread.
 pub fn request_borderless() {
-    if let Ok(true) = ApiInformation::IsPropertyPresent(&HSTRING::from("Windows.Graphics.Capture.GraphicsCaptureSession"), &HSTRING::from("IsBorderRequired")) {
-        if let Ok(op) = GraphicsCaptureAccess::RequestAccessAsync(GraphicsCaptureAccessKind::Borderless) {
+    if let Ok(true) = ApiInformation::IsPropertyPresent(
+        &HSTRING::from("Windows.Graphics.Capture.GraphicsCaptureSession"),
+        &HSTRING::from("IsBorderRequired"),
+    ) {
+        if let Ok(op) =
+            GraphicsCaptureAccess::RequestAccessAsync(GraphicsCaptureAccessKind::Borderless)
+        {
             let r = op.join();
             crate::log!("borderless capture access: {:?}", r.map(|s| s.0));
         }
@@ -170,7 +183,12 @@ impl VideoPipeline {
         let adapter = d3d::adapter_for_monitor(monitor)?;
         let dev = d3d::create_device(&adapter, false)?;
         let enc_dev = d3d::create_device(&adapter, true)?;
-        crate::log!("video: GPU {} (vendor {:04x}), target {:?}", dev.adapter_name, dev.vendor, target);
+        crate::log!(
+            "video: GPU {} (vendor {:04x}), target {:?}",
+            dev.adapter_name,
+            dev.vendor,
+            target
+        );
 
         let item = create_item(target)?;
         let size = item.Size()?;
@@ -179,13 +197,37 @@ impl VideoPipeline {
         let mut conv = Converter::new(&dev, cfg.out_w, cfg.out_h)?;
         let (hdr, white, peak) = d3d::hdr_info(monitor);
         conv.set_hdr(hdr, white, peak);
-        crate::log!("video: {}x{} -> {}x{} @{} fps, HDR {} (SDR white {:.0} nits, peak {:.0})", size.Width, size.Height, cfg.out_w, cfg.out_h, cfg.fps, hdr, white, peak);
+        crate::log!(
+            "video: {}x{} -> {}x{} @{} fps, HDR {} (SDR white {:.0} nits, peak {:.0})",
+            size.Width,
+            size.Height,
+            cfg.out_w,
+            cfg.out_h,
+            cfg.fps,
+            hdr,
+            white,
+            peak
+        );
 
         // NV12 pool, shared with the encoder device.
         let mut pool_tex = Vec::new();
         let mut pool_enc = Vec::new();
+        // Intel's encoder works on 16-aligned frames (1080 lines become 1088) and reads the imported texture at
+        // that size: give it the room. The converter still draws out_w x out_h; the rest is cropped.
+        let (tw, th) = if enc_dev.vendor == d3d::VENDOR_INTEL {
+            ((cfg.out_w + 15) & !15, (cfg.out_h + 15) & !15)
+        } else {
+            (cfg.out_w, cfg.out_h)
+        };
         for _ in 0..POOL {
-            let t = d3d::create_tex(&dev.device, cfg.out_w, cfg.out_h, DXGI_FORMAT_NV12, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, D3D11_RESOURCE_MISC_SHARED)?;
+            let t = d3d::create_tex(
+                &dev.device,
+                tw,
+                th,
+                DXGI_FORMAT_NV12,
+                D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE,
+                D3D11_RESOURCE_MISC_SHARED,
+            )?;
             let res: IDXGIResource = t.cast()?;
             let h = unsafe { res.GetSharedHandle()? };
             let mut opened: Option<ID3D11Texture2D> = None;
@@ -224,43 +266,106 @@ impl VideoPipeline {
         };
         let sc = shared_cell.clone();
         let (w, h) = (cfg.out_w, cfg.out_h);
-        let encoder = Encoder::create(&enc_dev.device, enc_dev.vendor, cfg.vendor_pref, &p, &pool_enc, move |codec| {
-            let ring = ring2.clone();
-            let sc = sc.clone();
-            let mut seg: Option<u32> = None;
-            Box::new(move |data: &[u8], key: bool, idx: u64| {
-                let s = seg.get_or_insert_with(|| ring.begin_segment(VideoParams { codec, width: w, height: h, fps }));
-                let pts = match sc.get() {
-                    Some(sh) => {
-                        sh.counters.bytes.fetch_add(data.len() as u64, Relaxed);
-                        sh.pts_anchor.load(Relaxed) + idx as i64 * sh.period - sh.latency.load(Relaxed)
-                    }
-                    None => qpc_now(),
-                };
-                ring.push(RecHdr { stream: STREAM_VIDEO, key, seg: *s, pts, size: data.len() as u32 }, data);
-            })
-        })
+        let encoder = Encoder::create(
+            &enc_dev.device,
+            enc_dev.vendor,
+            cfg.vendor_pref,
+            &p,
+            &pool_enc,
+            move |codec| {
+                let ring = ring2.clone();
+                let sc = sc.clone();
+                let mut seg: Option<u32> = None;
+                let mut seq: Option<Vec<u8>> = None;
+                let mut fixed = Vec::new();
+                Box::new(move |data: &[u8], key: bool, idx: u64| {
+                    // Keyframes are read from the data itself: replays may only start on real ones, and the encoder's
+                    // flag is not always exact (Intel AV1 in particular).
+                    let mut data = data;
+                    let key = match codec {
+                        Codec::Av1 => {
+                            let key = crate::mp4::av1_is_key(data).unwrap_or(key);
+                            if crate::mp4::av1_has_seq(data) {
+                                if let Some(h) = crate::mp4::av1_seq_header(data) {
+                                    seq = Some(h);
+                                }
+                            } else if key {
+                                // A start point needs the sequence header in front of it.
+                                if let Some(h) = &seq {
+                                    crate::mp4::av1_with_seq(data, h, &mut fixed);
+                                    data = &fixed;
+                                }
+                            }
+                            key
+                        }
+                        Codec::H264 => crate::mp4::h264_is_idr(data).unwrap_or(key),
+                    };
+                    let s = seg.get_or_insert_with(|| {
+                        ring.begin_segment(VideoParams {
+                            codec,
+                            width: w,
+                            height: h,
+                            fps,
+                        })
+                    });
+                    let pts = match sc.get() {
+                        Some(sh) => {
+                            if key {
+                                sh.last_key_idx.store(idx as i64, Relaxed);
+                            }
+                            sh.counters.bytes.fetch_add(data.len() as u64, Relaxed);
+                            sh.pts_anchor.load(Relaxed) + idx as i64 * sh.period
+                                - sh.latency.load(Relaxed)
+                        }
+                        None => qpc_now(),
+                    };
+                    ring.push(
+                        RecHdr {
+                            stream: STREAM_VIDEO,
+                            key,
+                            seg: *s,
+                            pts,
+                            size: data.len() as u32,
+                        },
+                        data,
+                    );
+                })
+            },
+        )
         .map_err(|e| Error::new(E_FAIL, e))?;
         let codec = encoder.codec;
         let encoder_name = encoder.vendor_name;
         crate::log!("video: encoder {} {:?}", encoder_name, codec);
 
         let pixel_format = capture_format(hdr);
-        let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&winrt_dev, pixel_format, WGC_BUFFERS, size)?;
+        let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
+            &winrt_dev,
+            pixel_format,
+            WGC_BUFFERS,
+            size,
+        )?;
         let session = pool.CreateCaptureSession(&item)?;
         let cls = HSTRING::from("Windows.Graphics.Capture.GraphicsCaptureSession");
-        if ApiInformation::IsPropertyPresent(&cls, &HSTRING::from("IsCursorCaptureEnabled")).unwrap_or(false) {
+        if ApiInformation::IsPropertyPresent(&cls, &HSTRING::from("IsCursorCaptureEnabled"))
+            .unwrap_or(false)
+        {
             let _ = session.SetIsCursorCaptureEnabled(cfg.cursor);
         }
-        if ApiInformation::IsPropertyPresent(&cls, &HSTRING::from("IsBorderRequired")).unwrap_or(false) {
+        if ApiInformation::IsPropertyPresent(&cls, &HSTRING::from("IsBorderRequired"))
+            .unwrap_or(false)
+        {
             let _ = session.SetIsBorderRequired(false);
         }
-        let has_interval = ApiInformation::IsPropertyPresent(&cls, &HSTRING::from("MinUpdateInterval")).unwrap_or(false);
+        let has_interval =
+            ApiInformation::IsPropertyPresent(&cls, &HSTRING::from("MinUpdateInterval"))
+                .unwrap_or(false);
         // Never ask for frames much faster than we record: every delivered frame is an extra full-screen copy in
         // the compositor, and on a high refresh desktop (a 240 Hz cursor) that made the desktop itself drop frames.
         let interval_ms = min_interval_ms(cfg.fps);
         if has_interval {
-            let _ = session.SetMinUpdateInterval(windows::Foundation::TimeSpan { duration: (interval_ms * 10_000.0) as i64 });
+            let _ = session.SetMinUpdateInterval(windows::Foundation::TimeSpan {
+                duration: (interval_ms * 10_000.0) as i64,
+            });
         }
 
         let (tx, rx) = channel::<Job>();
@@ -281,6 +386,7 @@ impl VideoPipeline {
                 winrt_dev,
                 pool: Some(pool.clone()),
                 session: Some(session.clone()),
+                item: Some(item.clone()),
                 stopped: false,
             }),
             free: Mutex::new((0..POOL).collect()),
@@ -294,6 +400,7 @@ impl VideoPipeline {
             pts_anchor: AtomicI64::new(0),
             latency: AtomicI64::new(0),
             period,
+            last_key_idx: AtomicI64::new(-1),
         });
         let _ = shared_cell.set(shared.clone());
 
@@ -307,16 +414,32 @@ impl VideoPipeline {
 
         // Frames.
         let sh = shared.clone();
-        pool.FrameArrived(&TypedEventHandler::new(move |p: Ref<Direct3D11CaptureFramePool>, _| {
-            if let Some(p) = p.as_ref() {
-                on_frame(&sh, p);
-            }
+        pool.FrameArrived(&TypedEventHandler::new(
+            move |p: Ref<Direct3D11CaptureFramePool>, _| {
+                if let Some(p) = p.as_ref() {
+                    on_frame(&sh, p);
+                }
+                Ok(())
+            },
+        ))?;
+        // The window closed or the monitor went away: without this the replay would just freeze.
+        let sh = shared.clone();
+        item.Closed(&TypedEventHandler::new(move |_, _| {
+            fail(&sh, "capture target closed".into());
             Ok(())
         }))?;
         session.StartCapture()?;
-        let _ = item;
 
-        Ok(VideoPipeline { shared, enc_thread: Some(enc_thread), codec, encoder_name, out_w: cfg.out_w, out_h: cfg.out_h, fps: cfg.fps, monitor })
+        Ok(VideoPipeline {
+            shared,
+            enc_thread: Some(enc_thread),
+            codec,
+            encoder_name,
+            out_w: cfg.out_w,
+            out_h: cfg.out_h,
+            fps: cfg.fps,
+            monitor,
+        })
     }
 
     pub fn set_paused(&self, p: bool) {
@@ -353,19 +476,27 @@ impl VideoPipeline {
         if self.enc_thread.is_none() {
             return;
         }
-        {
+        // Taken under the lock, closed after it: a frame callback waiting on the lock must not be waited on.
+        let (held, session, pool, item) = {
             let mut c = self.shared.cap.lock().unwrap();
             c.stopped = true;
-            for h in c.batch.drain(..) {
-                let _ = h.frame.Close();
-            }
-            if let Some(s) = c.session.take() {
-                let _ = s.Close();
-            }
-            if let Some(p) = c.pool.take() {
-                let _ = p.Close();
-            }
+            (
+                c.batch.drain(..).collect::<Vec<_>>(),
+                c.session.take(),
+                c.pool.take(),
+                c.item.take(),
+            )
+        };
+        for h in held {
+            let _ = h.frame.Close();
         }
+        if let Some(s) = session {
+            let _ = s.Close();
+        }
+        if let Some(p) = pool {
+            let _ = p.Close();
+        }
+        drop(item);
         *self.shared.tx.lock().unwrap() = None;
         if let Some(t) = self.enc_thread.take() {
             let _ = t.join();
@@ -421,6 +552,11 @@ fn on_frame(sh: &Arc<Shared>, pool: &Direct3D11CaptureFramePool) {
     };
     sh.counters.delivered.fetch_add(1, Relaxed);
     let period = c.period;
+    // Failed: the engine rebuilds the pipeline shortly; converting frames nobody will encode is wasted GPU time.
+    if sh.failed.load(Relaxed) {
+        let _ = frame.Close();
+        return;
+    }
 
     if sh.paused.load(Relaxed) {
         let _ = frame.Close();
@@ -457,12 +593,22 @@ fn on_frame(sh: &Arc<Shared>, pool: &Direct3D11CaptureFramePool) {
         let os = hns_to_qpc(srt.duration);
         let lat = (arrive - os).clamp(0, qpc_freq() / 10);
         let old = sh.latency.load(Relaxed);
-        sh.latency.store(if old == 0 { lat } else { old + (lat - old) / 16 }, Relaxed);
+        sh.latency.store(
+            if old == 0 {
+                lat
+            } else {
+                old + (lat - old) / 16
+            },
+            Relaxed,
+        );
     }
 
     // Window resized: recreate the pool at the new size (output size stays fixed; the converter letterboxes).
     if let Ok(cs) = frame.ContentSize() {
-        if (cs.Width != c.pool_size.Width || cs.Height != c.pool_size.Height) && cs.Width > 0 && cs.Height > 0 {
+        if (cs.Width != c.pool_size.Width || cs.Height != c.pool_size.Height)
+            && cs.Width > 0
+            && cs.Height > 0
+        {
             c.pool_size = cs;
             let dev = c.winrt_dev.clone();
             let fmt = c.pixel_format;
@@ -478,7 +624,10 @@ fn on_frame(sh: &Arc<Shared>, pool: &Direct3D11CaptureFramePool) {
     if c.batch.is_empty() {
         sh.batch_since.store(arrive, Relaxed);
     }
-    c.batch.push(Held { frame, slot_idx: slot });
+    c.batch.push(Held {
+        frame,
+        slot_idx: slot,
+    });
     if c.batch.len() >= BATCH {
         process_batch(sh, &mut c);
     }
@@ -513,7 +662,11 @@ fn process_batch(sh: &Shared, c: &mut CapState) {
             Err(e) => Err(e),
         };
         match r {
-            Ok(()) => jobs.push(Job { slot, idx: h.slot_idx, fence: 0 }),
+            Ok(()) => jobs.push(Job {
+                slot,
+                idx: h.slot_idx,
+                fence: 0,
+            }),
             Err(e) => {
                 sh.free.lock().unwrap().push(slot);
                 let removed = unsafe { c.dev.device.GetDeviceRemovedReason() };
@@ -528,6 +681,9 @@ fn process_batch(sh: &Shared, c: &mut CapState) {
     unsafe {
         let _ = c.ctx4.Signal(&c.fence, v);
         c.dev.context.Flush();
+        if let Err(e) = c.dev.device.GetDeviceRemovedReason() {
+            fail(sh, format!("GPU device removed: {e}"));
+        }
     }
     for h in held {
         let _ = h.frame.Close();
@@ -555,7 +711,13 @@ fn flush_partial(sh: &Shared, max_age: i64) {
 pub struct SendCell<T>(pub T);
 unsafe impl<T> Send for SendCell<T> {}
 
-fn encode_loop(sh: Arc<Shared>, rx: Receiver<Job>, mut enc: Encoder, fence: SendCell<ID3D11Fence>, fps: u32) {
+fn encode_loop(
+    sh: Arc<Shared>,
+    rx: Receiver<Job>,
+    mut enc: Encoder,
+    fence: SendCell<ID3D11Fence>,
+    fps: u32,
+) {
     let fence = fence.0;
     unsafe {
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
@@ -566,6 +728,20 @@ fn encode_loop(sh: Arc<Shared>, rx: Receiver<Job>, mut enc: Encoder, fence: Send
     let hold = period * (BATCH as i64 + 2) + qpc_freq() / 100;
     let mut last: Option<(usize, i64)> = None; // (slot, idx) of the last encoded frame, kept for repeats
     let mut force_key = true;
+    // AV1: a picture that doesn't change is not encoded again for every output slot (that cost as much encoder
+    // time as real frames and most of the bitrate on a still screen); the frame just lasts longer in the clip.
+    // One repeat a second keeps the clip's end bounded. H.264 repeats every slot here as before.
+    // (Filling the gaps at save time with AV1 "show that frame again" frames was tried: Windows' hardware AV1
+    // decoding fails on them, which broke seeking in the clip player.)
+    let live_repeats = enc.codec == Codec::H264;
+    let still = if live_repeats { 1 } else { fps.max(1) as i64 };
+    let repeat_after = |_li: i64| -> i64 { still };
+    // The encoder's GOP counts encoded frames, which with skipping can stretch to minutes on a still screen:
+    // a key frame at least once a second of time keeps seeking and clip starts quick.
+    let mut forced_at: i64 = i64::MIN / 2;
+    let key_due = |idx: i64, forced_at: i64| {
+        !live_repeats && idx - sh.last_key_idx.load(Relaxed).max(forced_at) >= fps.max(1) as i64
+    };
     let mut queue: VecDeque<Job> = VecDeque::new();
     let mut pgen = sh.pause_gen.load(SeqCst);
 
@@ -590,12 +766,16 @@ fn encode_loop(sh: Arc<Shared>, rx: Receiver<Job>, mut enc: Encoder, fence: Send
         }
         if let Some((_, li)) = last {
             if !sh.paused.load(Relaxed) && anchor != 0 {
-                let due = anchor + (li + 1) * period + hold;
+                let due = anchor + (li + repeat_after(li)) * period + hold;
                 let ms = ((due - now) * 1000 / qpc_freq()).max(1) as u64;
                 wait = wait.min(Duration::from_millis(ms));
             }
         }
-        let got = if let Some(j) = queue.pop_front() { Ok(j) } else { rx.recv_timeout(wait) };
+        let got = if let Some(j) = queue.pop_front() {
+            Ok(j)
+        } else {
+            rx.recv_timeout(wait)
+        };
         if sh.failed.load(Relaxed) {
             if let Ok(j) = got {
                 release(j.slot);
@@ -603,7 +783,10 @@ fn encode_loop(sh: Arc<Shared>, rx: Receiver<Job>, mut enc: Encoder, fence: Send
             while let Ok(j) = rx.try_recv() {
                 release(j.slot);
             }
-            if matches!(rx.recv_timeout(Duration::from_millis(200)), Err(RecvTimeoutError::Disconnected)) {
+            if matches!(
+                rx.recv_timeout(Duration::from_millis(200)),
+                Err(RecvTimeoutError::Disconnected)
+            ) {
                 break;
             }
             continue;
@@ -627,7 +810,7 @@ fn encode_loop(sh: Arc<Shared>, rx: Receiver<Job>, mut enc: Encoder, fence: Send
                         continue;
                     }
                     let gap = j.idx - li - 1;
-                    if gap > 0 && gap <= fps as i64 * 2 {
+                    if gap > 0 && gap <= fps as i64 * 2 && live_repeats {
                         let (ls, _) = last.unwrap();
                         for k in 1..=gap {
                             if !do_encode(ls, li + k, false, &mut enc) {
@@ -635,15 +818,28 @@ fn encode_loop(sh: Arc<Shared>, rx: Receiver<Job>, mut enc: Encoder, fence: Send
                             }
                             sh.counters.repeated.fetch_add(1, Relaxed);
                         }
-                    } else if gap > 0 {
+                    } else if gap > fps as i64 * 2 {
                         force_key = true; // resumed after a pause: start a clean GOP
                     }
                 }
                 // The conversion must have finished on the capture device's GPU queue.
                 unsafe {
-                    if fence.GetCompletedValue() < j.fence && fence.SetEventOnCompletion(j.fence, event).is_ok() {
-                        WaitForSingleObject(event, 2000);
+                    if fence.GetCompletedValue() < j.fence
+                        && fence.SetEventOnCompletion(j.fence, event).is_ok()
+                        && WaitForSingleObject(event, 2000) != WAIT_OBJECT_0
+                    {
+                        // Two seconds without the conversion finishing: a hung or reset GPU. Encoding the
+                        // half-written texture would only put garbage in the buffer; rebuild instead.
+                        fail(&sh, "GPU conversion timed out".into());
+                        release(j.slot);
+                        continue;
                     }
+                }
+                if key_due(j.idx, forced_at) {
+                    force_key = true;
+                }
+                if force_key {
+                    forced_at = j.idx;
                 }
                 if do_encode(j.slot, j.idx, force_key, &mut enc) {
                     sh.counters.encoded.fetch_add(1, Relaxed);
@@ -658,7 +854,7 @@ fn encode_loop(sh: Arc<Shared>, rx: Receiver<Job>, mut enc: Encoder, fence: Send
             }
             Err(RecvTimeoutError::Timeout) => {
                 flush_partial(&sh, batch_age);
-                // Static content: repeat the last frame for overdue slots (CFR output).
+                // A still picture: repeat the last frame once a second.
                 if let Some((ls, li)) = last {
                     if sh.paused.load(Relaxed) {
                         continue;
@@ -666,17 +862,33 @@ fn encode_loop(sh: Arc<Shared>, rx: Receiver<Job>, mut enc: Encoder, fence: Send
                     let anchor = sh.pts_anchor.load(Relaxed);
                     let now = qpc_now();
                     let mut idx = li;
-                    while anchor + (idx + 1) * period + hold <= now && idx - li < fps as i64 * 2 {
+                    let after = repeat_after(li);
+                    while anchor + (idx + after) * period + hold <= now && idx - li < fps as i64 * 2
+                    {
                         // A real frame may have just been queued; take it first.
                         if let Ok(j) = rx.try_recv() {
                             queue.push_back(j);
                             break;
                         }
-                        idx += 1;
-                        if !do_encode(ls, idx, false, &mut enc) {
+                        // H.264 fills every slot; AV1 repeats once, at the next slot after a key frame or else
+                        // the newest slot that is due.
+                        let next = if live_repeats || after == 1 {
+                            idx + 1
+                        } else {
+                            ((now - hold - anchor) / period).max(idx + 1)
+                        };
+                        let key = key_due(next, forced_at);
+                        if key {
+                            forced_at = next;
+                        }
+                        if !do_encode(ls, next, key, &mut enc) {
                             break;
                         }
+                        idx = next;
                         sh.counters.repeated.fetch_add(1, Relaxed);
+                        if !live_repeats {
+                            break;
+                        }
                     }
                     if idx != li {
                         last = Some((ls, idx));

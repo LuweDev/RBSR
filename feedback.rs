@@ -18,13 +18,17 @@ fn wav(notes: &[(f32, f32, f32)], volume: f32) -> Vec<u8> {
             let t = i as f32 / RATE as f32;
             let attack = (t / 0.006).min(1.0);
             let decay = (-t * 9.0 / len.max(0.05)).exp();
-            let v = (2.0 * std::f32::consts::PI * f * t).sin() * 0.8 + (4.0 * std::f32::consts::PI * f * t).sin() * 0.12;
+            let v = (2.0 * std::f32::consts::PI * f * t).sin() * 0.8
+                + (4.0 * std::f32::consts::PI * f * t).sin() * 0.12;
             if let Some(o) = buf.get_mut(s0 + i) {
                 *o += v * attack * decay * volume;
             }
         }
     }
-    let data: Vec<u8> = buf.iter().flat_map(|v| ((v.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes()).collect();
+    let data: Vec<u8> = buf
+        .iter()
+        .flat_map(|v| ((v.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes())
+        .collect();
     let mut w = Vec::with_capacity(44 + data.len());
     w.extend_from_slice(b"RIFF");
     w.extend_from_slice(&(36 + data.len() as u32).to_le_bytes());
@@ -52,6 +56,10 @@ pub fn chime(ok: bool) {
         FAIL.get_or_init(|| wav(&[(392.0, 0.0, 0.2), (311.1, 0.12, 0.3)], 0.25))
     };
     unsafe {
-        let _ = PlaySoundW(PCWSTR(w.as_ptr() as *const u16), None, SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
+        let _ = PlaySoundW(
+            PCWSTR(w.as_ptr() as *const u16),
+            None,
+            SND_MEMORY | SND_ASYNC | SND_NODEFAULT,
+        );
     }
 }

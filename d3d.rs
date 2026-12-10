@@ -33,7 +33,7 @@ pub fn adapter_for_monitor(mon: HMONITOR) -> Result<IDXGIAdapter1> {
         let mut i = 0;
         while let Ok(a) = f.EnumAdapters1(i) {
             i += 1;
-            let d = a.GetDesc1()?;
+            let Ok(d) = a.GetDesc1() else { continue };
             if (d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0 {
                 continue;
             }
@@ -101,17 +101,27 @@ pub fn monitors() -> Vec<HMONITOR> {
     }
     // Primary first.
     v.sort_by_key(|m| {
-        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
         unsafe {
             let _ = GetMonitorInfoW(*m, &mut mi);
         }
-        if mi.dwFlags & 1 != 0 { 0 } else { 1 + (mi.rcMonitor.left as i64 + 100000) as u64 }
+        if mi.dwFlags & 1 != 0 {
+            0
+        } else {
+            1 + (mi.rcMonitor.left as i64 + 100000) as u64
+        }
     });
     v
 }
 
 pub fn monitor_rect(m: HMONITOR) -> RECT {
-    let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+    let mut mi = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
     unsafe {
         let _ = GetMonitorInfoW(m, &mut mi);
     }
@@ -153,14 +163,24 @@ pub fn hdr_info(mon: HMONITOR) -> (bool, f32, f32) {
             let dev_name = crate::util::from_wide(&mi.szDevice);
             let mut np = 0u32;
             let mut nm = 0u32;
-            if GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut np, &mut nm) == ERROR_SUCCESS {
+            if GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut np, &mut nm) == ERROR_SUCCESS
+            {
                 let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); np as usize];
                 let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); nm as usize];
-                if QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &mut np, paths.as_mut_ptr(), &mut nm, modes.as_mut_ptr(), None) == ERROR_SUCCESS {
+                if QueryDisplayConfig(
+                    QDC_ONLY_ACTIVE_PATHS,
+                    &mut np,
+                    paths.as_mut_ptr(),
+                    &mut nm,
+                    modes.as_mut_ptr(),
+                    None,
+                ) == ERROR_SUCCESS
+                {
                     for p in &paths[..np as usize] {
                         let mut src = DISPLAYCONFIG_SOURCE_DEVICE_NAME::default();
                         src.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
-                        src.header.size = std::mem::size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32;
+                        src.header.size =
+                            std::mem::size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32;
                         src.header.adapterId = p.sourceInfo.adapterId;
                         src.header.id = p.sourceInfo.id;
                         if DisplayConfigGetDeviceInfo(&mut src.header) != 0 {
@@ -171,7 +191,8 @@ pub fn hdr_info(mon: HMONITOR) -> (bool, f32, f32) {
                         }
                         let mut wl = DISPLAYCONFIG_SDR_WHITE_LEVEL::default();
                         wl.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL;
-                        wl.header.size = std::mem::size_of::<DISPLAYCONFIG_SDR_WHITE_LEVEL>() as u32;
+                        wl.header.size =
+                            std::mem::size_of::<DISPLAYCONFIG_SDR_WHITE_LEVEL>() as u32;
                         wl.header.adapterId = p.targetInfo.adapterId;
                         wl.header.id = p.targetInfo.id;
                         if DisplayConfigGetDeviceInfo(&mut wl.header) == 0 && wl.SDRWhiteLevel > 0 {
@@ -195,14 +216,24 @@ pub fn texture_desc(t: &ID3D11Texture2D) -> D3D11_TEXTURE2D_DESC {
     d
 }
 
-pub fn create_tex(dev: &ID3D11Device, w: u32, h: u32, fmt: DXGI_FORMAT, bind: D3D11_BIND_FLAG, misc: D3D11_RESOURCE_MISC_FLAG) -> Result<ID3D11Texture2D> {
+pub fn create_tex(
+    dev: &ID3D11Device,
+    w: u32,
+    h: u32,
+    fmt: DXGI_FORMAT,
+    bind: D3D11_BIND_FLAG,
+    misc: D3D11_RESOURCE_MISC_FLAG,
+) -> Result<ID3D11Texture2D> {
     let d = D3D11_TEXTURE2D_DESC {
         Width: w,
         Height: h,
         MipLevels: 1,
         ArraySize: 1,
         Format: fmt,
-        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
         Usage: D3D11_USAGE_DEFAULT,
         BindFlags: bind.0 as u32,
         CPUAccessFlags: 0,
@@ -236,11 +267,19 @@ pub fn compile_shader(src: &str, entry: &str, target: &str) -> Result<Vec<u8>> {
     };
     if let Err(e) = r {
         let msg = err
-            .map(|b: ID3DBlob| unsafe { String::from_utf8_lossy(std::slice::from_raw_parts(b.GetBufferPointer() as *const u8, b.GetBufferSize())).into_owned() })
+            .map(|b: ID3DBlob| unsafe {
+                String::from_utf8_lossy(std::slice::from_raw_parts(
+                    b.GetBufferPointer() as *const u8,
+                    b.GetBufferSize(),
+                ))
+                .into_owned()
+            })
             .unwrap_or_default();
         crate::log!("shader {entry} compile failed: {msg}");
         return Err(e);
     }
     let b = blob.unwrap();
-    Ok(unsafe { std::slice::from_raw_parts(b.GetBufferPointer() as *const u8, b.GetBufferSize()).to_vec() })
+    Ok(unsafe {
+        std::slice::from_raw_parts(b.GetBufferPointer() as *const u8, b.GetBufferSize()).to_vec()
+    })
 }

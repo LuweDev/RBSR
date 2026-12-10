@@ -32,13 +32,27 @@ pub fn scan(dir: &str) -> Vec<Clip> {
                 }
                 continue;
             }
-            if path.extension().map(|x| x.eq_ignore_ascii_case("mp4")).unwrap_or(false) {
+            if path
+                .extension()
+                .map(|x| x.eq_ignore_ascii_case("mp4"))
+                .unwrap_or(false)
+            {
                 let meta = e.metadata().ok();
-                let game = path.parent().and_then(|p| p.file_name()).map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-                let modified = meta.as_ref().and_then(|m| m.modified().ok()).unwrap_or(SystemTime::UNIX_EPOCH);
+                let game = path
+                    .parent()
+                    .and_then(|p| p.file_name())
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let modified = meta
+                    .as_ref()
+                    .and_then(|m| m.modified().ok())
+                    .unwrap_or(SystemTime::UNIX_EPOCH);
                 let bytes = meta.map(|m| m.len()).unwrap_or(0);
                 v.push(Clip {
-                    name: path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(),
+                    name: path
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
                     game,
                     modified,
                     bytes,
@@ -60,7 +74,12 @@ thread_local! {
 }
 
 fn cached_duration(p: &Path, bytes: u64, modified: SystemTime) -> f64 {
-    if let Some(d) = DURATIONS.with(|c| c.borrow().get(p).filter(|e| e.0 == bytes && e.1 == modified).map(|e| e.2)) {
+    if let Some(d) = DURATIONS.with(|c| {
+        c.borrow()
+            .get(p)
+            .filter(|e| e.0 == bytes && e.1 == modified)
+            .map(|e| e.2)
+    }) {
         return d;
     }
     let d = mp4_duration(p).unwrap_or(0.0);
@@ -77,17 +96,33 @@ pub fn mp4_duration(p: &Path) -> Option<f64> {
     let b = &buf[..n];
     let pos = b.windows(4).position(|w| w == b"mvhd")?;
     let ver = *b.get(pos + 4)?;
-    let be32 = |o: usize| -> Option<u64> { Some(u32::from_be_bytes(b.get(o..o + 4)?.try_into().ok()?) as u64) };
-    let be64 = |o: usize| -> Option<u64> { Some(u64::from_be_bytes(b.get(o..o + 8)?.try_into().ok()?)) };
-    let (ts, dur) = if ver == 1 { (be32(pos + 8 + 16)?, be64(pos + 8 + 20)?) } else { (be32(pos + 8 + 8)?, be32(pos + 8 + 12)?) };
-    if ts == 0 { None } else { Some(dur as f64 / ts as f64) }
+    let be32 = |o: usize| -> Option<u64> {
+        Some(u32::from_be_bytes(b.get(o..o + 4)?.try_into().ok()?) as u64)
+    };
+    let be64 =
+        |o: usize| -> Option<u64> { Some(u64::from_be_bytes(b.get(o..o + 8)?.try_into().ok()?)) };
+    let (ts, dur) = if ver == 1 {
+        (be32(pos + 8 + 16)?, be64(pos + 8 + 20)?)
+    } else {
+        (be32(pos + 8 + 8)?, be32(pos + 8 + 12)?)
+    };
+    if ts == 0 {
+        None
+    } else {
+        Some(dur as f64 / ts as f64)
+    }
 }
 
 pub fn delete_to_recycle_bin(p: &Path) -> bool {
     let mut from: Vec<u16> = p.as_os_str().encode_wide_vec();
     from.push(0);
     from.push(0);
-    let mut op = SHFILEOPSTRUCTW { wFunc: FO_DELETE, pFrom: PCWSTR(from.as_ptr()), fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI).0 as u16, ..Default::default() };
+    let mut op = SHFILEOPSTRUCTW {
+        wFunc: FO_DELETE,
+        pFrom: PCWSTR(from.as_ptr()),
+        fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI).0 as u16,
+        ..Default::default()
+    };
     unsafe { SHFileOperationW(&mut op) == 0 && !op.fAnyOperationsAborted.as_bool() }
 }
 
@@ -155,20 +190,47 @@ impl Thumbnailer {
 
 fn thumbnail(p: &Path, w: i32, h: i32) -> Option<Thumb> {
     unsafe {
-        let item: IShellItemImageFactory = SHCreateItemFromParsingName(&HSTRING::from(p.as_os_str()), None).ok()?;
-        let bmp = item.GetImage(SIZE { cx: w, cy: h }, SIIGBF_THUMBNAILONLY | SIIGBF_BIGGERSIZEOK).or_else(|_| item.GetImage(SIZE { cx: w, cy: h }, SIIGBF_RESIZETOFIT)).ok()?;
+        let item: IShellItemImageFactory =
+            SHCreateItemFromParsingName(&HSTRING::from(p.as_os_str()), None).ok()?;
+        let bmp = item
+            .GetImage(
+                SIZE { cx: w, cy: h },
+                SIIGBF_THUMBNAILONLY | SIIGBF_BIGGERSIZEOK,
+            )
+            .or_else(|_| item.GetImage(SIZE { cx: w, cy: h }, SIIGBF_RESIZETOFIT))
+            .ok()?;
         let mut bm = BITMAP::default();
-        GetObjectW(bmp.into(), std::mem::size_of::<BITMAP>() as i32, Some(&mut bm as *mut _ as *mut _));
+        GetObjectW(
+            bmp.into(),
+            std::mem::size_of::<BITMAP>() as i32,
+            Some(&mut bm as *mut _ as *mut _),
+        );
         let (bw, bh) = (bm.bmWidth, bm.bmHeight);
         if bw <= 0 || bh <= 0 {
             let _ = DeleteObject(bmp.into());
             return None;
         }
         let mut bi = BITMAPINFO::default();
-        bi.bmiHeader = BITMAPINFOHEADER { biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: bw, biHeight: -bh, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB.0, ..Default::default() };
+        bi.bmiHeader = BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: bw,
+            biHeight: -bh,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        };
         let mut px = vec![0u8; (bw * bh * 4) as usize];
         let dc = GetDC(None);
-        let lines = GetDIBits(dc, bmp, 0, bh as u32, Some(px.as_mut_ptr() as *mut _), &mut bi, DIB_RGB_COLORS);
+        let lines = GetDIBits(
+            dc,
+            bmp,
+            0,
+            bh as u32,
+            Some(px.as_mut_ptr() as *mut _),
+            &mut bi,
+            DIB_RGB_COLORS,
+        );
         ReleaseDC(None, dc);
         let _ = DeleteObject(bmp.into());
         if lines == 0 {
@@ -177,6 +239,11 @@ fn thumbnail(p: &Path, w: i32, h: i32) -> Option<Thumb> {
         for c in px.chunks_exact_mut(4) {
             c[3] = 255;
         }
-        Some(Thumb { path: p.to_path_buf(), w: bw as u32, h: bh as u32, pixels: px })
+        Some(Thumb {
+            path: p.to_path_buf(),
+            w: bw as u32,
+            h: bh as u32,
+            pixels: px,
+        })
     }
 }

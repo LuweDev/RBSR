@@ -34,7 +34,9 @@ use windows::Win32::System::Recovery::RegisterApplicationRestart;
 use windows::Win32::System::Registry::*;
 use windows::Win32::System::Threading::{CreateMutexW, INFINITE};
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
-use windows::Win32::UI::Input::KeyboardAndMouse::{HOT_KEY_MODIFIERS, MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    HOT_KEY_MODIFIERS, MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey,
+};
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::*;
@@ -99,23 +101,66 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let tray_only = args.iter().any(|a| a == "--tray");
     // Command line tools log to their own file: the running app's log must survive them.
-    if args.iter().any(|a| a == "--verify" || a == "--check-update" || a == "--selftest") {
+    if args.iter().any(|a| {
+        a == "--verify"
+            || a == "--check-update"
+            || a == "--selftest"
+            || a == "--seektest"
+            || a == "--playloop"
+    }) {
         util::init_log("instant-replay-tools");
-        log!("Instant Replay {} {:?}", env!("CARGO_PKG_VERSION"), &args[1..]);
+        log!(
+            "Instant Replay {} {:?}",
+            env!("CARGO_PKG_VERSION"),
+            &args[1..]
+        );
     }
     if let Some(i) = args.iter().position(|a| a == "--verify") {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         }
-        let ok = args.get(i + 1).map(|p| selftest::verify(std::path::Path::new(p))).unwrap_or(false);
+        let ok = args
+            .get(i + 1)
+            .map(|p| selftest::verify(std::path::Path::new(p)))
+            .unwrap_or(false);
+        std::process::exit(if ok { 0 } else { 1 });
+    }
+    if let Some(i) = args.iter().position(|a| a == "--playloop") {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        }
+        let n = args.get(i + 2).and_then(|s| s.parse().ok()).unwrap_or(20);
+        let ok = args
+            .get(i + 1)
+            .map(|p| player::play_loop(std::path::Path::new(p), n))
+            .unwrap_or(false);
+        std::process::exit(if ok { 0 } else { 1 });
+    }
+    if let Some(i) = args.iter().position(|a| a == "--seektest") {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        }
+        let ok = args
+            .get(i + 1)
+            .map(|p| player::seek_test(std::path::Path::new(p)))
+            .unwrap_or(false);
         std::process::exit(if ok { 0 } else { 1 });
     }
     if let Some(i) = args.iter().position(|a| a == "--check-update") {
-        std::process::exit(if updater::cli_check(args.get(i + 1).map(|s| s.as_str())) { 0 } else { 1 });
+        std::process::exit(if updater::cli_check(args.get(i + 1).map(|s| s.as_str())) {
+            0
+        } else {
+            1
+        });
     }
     if let Some(i) = args.iter().position(|a| a == "--selftest") {
         let secs = args.get(i + 1).and_then(|s| s.parse().ok()).unwrap_or(12);
-        let dir = args.get(i + 2).cloned().unwrap_or_else(|| util::data_dir().join("selftest").to_string_lossy().to_string());
+        let dir = args.get(i + 2).cloned().unwrap_or_else(|| {
+            util::data_dir()
+                .join("selftest")
+                .to_string_lossy()
+                .to_string()
+        });
         let ok = selftest::run(secs, &dir, args.get(i + 3..).unwrap_or(&[]));
         std::process::exit(if ok { 0 } else { 1 });
     }
@@ -151,9 +196,28 @@ fn main() {
         }
 
         let hinst = GetModuleHandleW(None).unwrap_or_default();
-        let wc = WNDCLASSEXW { cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32, lpfnWndProc: Some(main_proc), hInstance: hinst.into(), lpszClassName: MAIN_CLASS, ..Default::default() };
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(main_proc),
+            hInstance: hinst.into(),
+            lpszClassName: MAIN_CLASS,
+            ..Default::default()
+        };
         RegisterClassExW(&wc);
-        let Ok(hwnd) = CreateWindowExW(WS_EX_TOOLWINDOW, MAIN_CLASS, w!("Instant Replay"), WS_POPUP, 0, 0, 0, 0, None, None, Some(hinst.into()), None) else {
+        let Ok(hwnd) = CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            MAIN_CLASS,
+            w!("RBSR - Rolling Buffer Screen Recorder"),
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            Some(hinst.into()),
+            None,
+        ) else {
             log!("cannot create main window");
             return;
         };
@@ -162,7 +226,16 @@ fn main() {
         let engine = engine::start(settings.clone(), hwnd);
         ENGINE_TX.with(|t| *t.borrow_mut() = Some(engine.tx.clone()));
         let pad = pad::PadThread::start(hwnd, &settings);
-        let app = App { hwnd, settings, engine, overlay: None, opened_qpc: 0, pad, tip: String::new(), taskbar_created };
+        let app = App {
+            hwnd,
+            settings,
+            engine,
+            overlay: None,
+            opened_qpc: 0,
+            pad,
+            tip: String::new(),
+            taskbar_created,
+        };
         APP.with(|a| *a.borrow_mut() = Some(app));
 
         with_app(|a| {
@@ -170,13 +243,24 @@ fn main() {
             a.register_hotkeys();
             a.apply_startup();
         });
-        SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None, Some(on_foreground), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+        SetWinEventHook(
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_FOREGROUND,
+            None,
+            Some(on_foreground),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+        );
         with_app(|a| a.engine.send(Cmd::Foreground(GetForegroundWindow())));
         SetTimer(Some(hwnd), TIMER_TIP, 2000, None);
         if first_run {
             with_app(|a| {
                 let hk = a.settings.hotkey_overlay.label();
-                a.balloon("Instant Replay is running", &format!("Press {hk} or hold Share on your controller."));
+                a.balloon(
+                    "RBSR is running",
+                    &format!("Press {hk} or hold Share on your controller."),
+                );
             });
         }
         if !tray_only {
@@ -200,7 +284,14 @@ fn run_loop() {
     unsafe {
         let mut msg = MSG::default();
         loop {
-            let timeout = with_app(|a| a.overlay.as_ref().and_then(|o| o.deadline())).flatten().map(|d| d.saturating_duration_since(Instant::now()).as_millis().min(1000) as u32).unwrap_or(INFINITE);
+            let timeout = with_app(|a| a.overlay.as_ref().and_then(|o| o.deadline()))
+                .flatten()
+                .map(|d| {
+                    d.saturating_duration_since(Instant::now())
+                        .as_millis()
+                        .min(1000) as u32
+                })
+                .unwrap_or(INFINITE);
             if timeout > 0 {
                 MsgWaitForMultipleObjectsEx(None, timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
             }
@@ -219,12 +310,20 @@ fn run_loop() {
 /// Draws the overlay when due and carries out what it asked for.
 fn tick() {
     let actions = with_app(|a| {
-        let due = a.overlay.as_ref().and_then(|o| o.deadline()).map(|d| d <= Instant::now()).unwrap_or(false);
+        let due = a
+            .overlay
+            .as_ref()
+            .and_then(|o| o.deadline())
+            .map(|d| d <= Instant::now())
+            .unwrap_or(false);
         if !due {
             return Vec::new();
         }
         let st = a.engine.status();
-        a.overlay.as_mut().map(|o| o.frame(Some(st))).unwrap_or_default()
+        a.overlay
+            .as_mut()
+            .map(|o| o.frame(Some(st)))
+            .unwrap_or_default()
     })
     .unwrap_or_default();
     for act in actions {
@@ -236,7 +335,13 @@ fn handle_action(act: Action) {
     match act {
         Action::ChooseFolder => {
             // Modal dialog: run it without holding the app borrow (it pumps messages).
-            let (owner, cur) = with_app(|a| (a.overlay.as_ref().map(|o| o.hwnd).unwrap_or(a.hwnd), a.settings.save_dir.clone())).unwrap_or_default();
+            let (owner, cur) = with_app(|a| {
+                (
+                    a.overlay.as_ref().map(|o| o.hwnd).unwrap_or(a.hwnd),
+                    a.settings.save_dir.clone(),
+                )
+            })
+            .unwrap_or_default();
             let picked = overlay::with_hooks_passive(|| pick_folder(owner, &cur));
             if let Some(p) = picked {
                 with_app(|a| {
@@ -259,10 +364,17 @@ impl App {
         match act {
             Action::Close => self.close_overlay(),
             Action::Save(secs) => {
-                let end_qpc = if self.settings.pause_while_overlay { self.opened_qpc } else { qpc_now() };
+                let end_qpc = if self.settings.pause_while_overlay {
+                    self.opened_qpc
+                } else {
+                    qpc_now()
+                };
                 self.engine.send(Cmd::Save { secs, end_qpc });
-                self.settings.last_duration_secs = secs.round() as u32;
-                self.settings.save();
+                let d = secs.round() as u32;
+                if d != self.settings.last_duration_secs {
+                    self.settings.last_duration_secs = d;
+                    self.settings.save();
+                }
                 self.close_overlay();
             }
             Action::ApplySettings => {
@@ -281,7 +393,8 @@ impl App {
     fn apply_settings(&mut self) {
         self.settings.sanitize();
         self.settings.save();
-        self.engine.send(Cmd::Settings(Box::new(self.settings.clone())));
+        self.engine
+            .send(Cmd::Settings(Box::new(self.settings.clone())));
         self.register_hotkeys();
         self.apply_startup();
         self.pad.configure(&self.settings);
@@ -298,11 +411,19 @@ impl App {
         // Games mode: open where the game is (the window in front). Everything mode: on the recorded monitor.
         let front = unsafe { MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTONEAREST) };
         let mon = match self.settings.mode {
-            config::CaptureMode::Everything => crate::d3d::monitors().get(self.settings.monitor as usize).copied().unwrap_or(front),
+            config::CaptureMode::Everything => crate::d3d::monitors()
+                .get(self.settings.monitor as usize)
+                .copied()
+                .unwrap_or(front),
             config::CaptureMode::Games => front,
         };
         self.engine.send(Cmd::Overlay(true));
-        match Overlay::open(mon, &self.settings, self.engine.status(), self.pad.connected()) {
+        match Overlay::open(
+            mon,
+            &self.settings,
+            self.engine.status(),
+            self.pad.connected(),
+        ) {
             Ok(mut o) => {
                 o.ui.mics = audio::list_mics();
                 self.overlay = Some(o);
@@ -323,20 +444,38 @@ impl App {
     }
 
     fn toggle_overlay(&mut self) {
-        if self.overlay.is_some() { self.close_overlay() } else { self.open_overlay() }
+        if self.overlay.is_some() {
+            self.close_overlay()
+        } else {
+            self.open_overlay()
+        }
     }
 
     fn quick_save(&mut self) {
         let secs = self.settings.quick_save_secs as f64;
-        self.engine.send(Cmd::Save { secs, end_qpc: qpc_now() });
+        self.engine.send(Cmd::Save {
+            secs,
+            end_qpc: qpc_now(),
+        });
     }
 
     fn register_hotkeys(&self) {
         unsafe {
             let _ = UnregisterHotKey(Some(self.hwnd), HK_SAVE);
             let _ = UnregisterHotKey(Some(self.hwnd), HK_OVERLAY);
-            for (id, hk) in [(HK_SAVE, self.settings.hotkey_save), (HK_OVERLAY, self.settings.hotkey_overlay)] {
-                if hk.vk != 0 && RegisterHotKey(Some(self.hwnd), id, HOT_KEY_MODIFIERS(hk.mods) | MOD_NOREPEAT, hk.vk).is_err() {
+            for (id, hk) in [
+                (HK_SAVE, self.settings.hotkey_save),
+                (HK_OVERLAY, self.settings.hotkey_overlay),
+            ] {
+                if hk.vk != 0
+                    && RegisterHotKey(
+                        Some(self.hwnd),
+                        id,
+                        HOT_KEY_MODIFIERS(hk.mods) | MOD_NOREPEAT,
+                        hk.vk,
+                    )
+                    .is_err()
+                {
                     log!("hotkey {} is taken by another app", hk.label());
                 }
             }
@@ -350,9 +489,18 @@ impl App {
         unsafe {
             let key = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
             if self.settings.start_with_windows {
-                let exe = std::env::current_exe().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
+                let exe = std::env::current_exe()
+                    .map(|p| p.to_string_lossy().to_string())
+                    .unwrap_or_default();
                 let v = WStr::new(&format!("\"{exe}\" --tray"));
-                let _ = RegSetKeyValueW(HKEY_CURRENT_USER, key, w!("InstantReplay"), REG_SZ.0, Some(v.0.as_ptr() as *const _), (v.0.len() * 2) as u32);
+                let _ = RegSetKeyValueW(
+                    HKEY_CURRENT_USER,
+                    key,
+                    w!("InstantReplay"),
+                    REG_SZ.0,
+                    Some(v.0.as_ptr() as *const _),
+                    (v.0.len() * 2) as u32,
+                );
             } else {
                 let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, key, w!("InstantReplay"));
             }
@@ -362,11 +510,23 @@ impl App {
     // ---------------------------------------------------------------- tray
 
     fn icon_data(&self) -> NOTIFYICONDATAW {
-        let mut nid = NOTIFYICONDATAW { cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32, hWnd: self.hwnd, uID: 1, ..Default::default() };
+        let mut nid = NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: self.hwnd,
+            uID: 1,
+            ..Default::default()
+        };
         nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP | NIF_SHOWTIP;
         nid.uCallbackMessage = WM_APP_TRAY;
         nid.hIcon = tray_icon();
-        copy_w(&mut nid.szTip, if self.tip.is_empty() { "Instant Replay" } else { &self.tip });
+        copy_w(
+            &mut nid.szTip,
+            if self.tip.is_empty() {
+                "RBSR - Rolling Buffer Screen Recorder"
+            } else {
+                &self.tip
+            },
+        );
         nid
     }
 
@@ -381,7 +541,12 @@ impl App {
 
     fn remove_tray(&self) {
         unsafe {
-            let nid = NOTIFYICONDATAW { cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32, hWnd: self.hwnd, uID: 1, ..Default::default() };
+            let nid = NOTIFYICONDATAW {
+                cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+                hWnd: self.hwnd,
+                uID: 1,
+                ..Default::default()
+            };
             let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
         }
     }
@@ -389,13 +554,13 @@ impl App {
     fn update_tip(&mut self) {
         let s = self.engine.status();
         let tip = if !s.error.is_empty() {
-            format!("Instant Replay: {}", s.error)
+            format!("RBSR: {}", s.error)
         } else if !s.recording {
-            "Instant Replay: waiting for a game".to_string()
+            "RBSR: waiting for a game".to_string()
         } else if s.paused {
-            format!("Instant Replay: paused ({})", s.target)
+            format!("RBSR: paused ({})", s.target)
         } else {
-            format!("Instant Replay: recording {}", s.target)
+            format!("RBSR: recording {}", s.target)
         };
         if tip != self.tip {
             self.tip = tip;
@@ -430,7 +595,10 @@ impl App {
                         pad::rumble();
                     }
                     if self.settings.feedback_toast {
-                        let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                        let name = path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_default();
                         self.balloon(&format!("Saved {}", util::fmt_short(secs)), &name);
                     }
                 }
@@ -452,7 +620,16 @@ fn tray_icon() -> HICON {
     static ICON: std::sync::OnceLock<isize> = std::sync::OnceLock::new();
     let h = *ICON.get_or_init(|| unsafe {
         let hinst = GetModuleHandleW(None).unwrap_or_default();
-        LoadImageW(Some(hinst.into()), PCWSTR(1 as _), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR).map(|h| h.0 as isize).unwrap_or(0)
+        LoadImageW(
+            Some(hinst.into()),
+            PCWSTR(1 as _),
+            IMAGE_ICON,
+            GetSystemMetrics(SM_CXSMICON),
+            GetSystemMetrics(SM_CYSMICON),
+            LR_DEFAULTCOLOR,
+        )
+        .map(|h| h.0 as isize)
+        .unwrap_or(0)
     });
     HICON(h as *mut _)
 }
@@ -464,7 +641,8 @@ fn copy_w(dst: &mut [u16], s: &str) {
 }
 
 fn tray_menu(hwnd: HWND) {
-    let (paused, quick) = with_app(|a| (a.engine.status().user_paused, a.settings.quick_save_secs)).unwrap_or((false, 60));
+    let (paused, quick) = with_app(|a| (a.engine.status().user_paused, a.settings.quick_save_secs))
+        .unwrap_or((false, 60));
     unsafe {
         let Ok(m) = CreatePopupMenu() else { return };
         let item = |id: u32, text: &str| {
@@ -472,8 +650,18 @@ fn tray_menu(hwnd: HWND) {
             let _ = AppendMenuW(m, MF_STRING, id as usize, t.pcwstr());
         };
         item(ID_OPEN, "Open");
-        item(ID_SAVE, &format!("Save last {}", util::fmt_short(quick as f64)));
-        item(ID_PAUSE, if paused { "Resume recording" } else { "Pause recording" });
+        item(
+            ID_SAVE,
+            &format!("Save last {}", util::fmt_short(quick as f64)),
+        );
+        item(
+            ID_PAUSE,
+            if paused {
+                "Resume recording"
+            } else {
+                "Pause recording"
+            },
+        );
         item(ID_FOLDER, "Clips folder");
         let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
         item(ID_QUIT, "Quit");
@@ -481,7 +669,16 @@ fn tray_menu(hwnd: HWND) {
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
         let _ = SetForegroundWindow(hwnd);
-        let cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, pt.x, pt.y, Some(0), hwnd, None).0 as u32;
+        let cmd = TrackPopupMenu(
+            m,
+            TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN,
+            pt.x,
+            pt.y,
+            Some(0),
+            hwnd,
+            None,
+        )
+        .0 as u32;
         let _ = DestroyMenu(m);
         // Documented TrackPopupMenu quirk: without this the menu can fail to close when clicking elsewhere next time.
         let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
@@ -594,7 +791,15 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
     }
 }
 
-unsafe extern "system" fn on_foreground(_h: HWINEVENTHOOK, _ev: u32, hwnd: HWND, id_object: i32, _child: i32, _thread: u32, _time: u32) {
+unsafe extern "system" fn on_foreground(
+    _h: HWINEVENTHOOK,
+    _ev: u32,
+    hwnd: HWND,
+    id_object: i32,
+    _child: i32,
+    _thread: u32,
+    _time: u32,
+) {
     if id_object != OBJID_WINDOW.0 {
         return;
     }
@@ -607,10 +812,14 @@ unsafe extern "system" fn on_foreground(_h: HWINEVENTHOOK, _ev: u32, hwnd: HWND,
 
 fn pick_folder(owner: HWND, current: &str) -> Option<String> {
     unsafe {
-        let dlg: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        let dlg: IFileOpenDialog =
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
         let opts = dlg.GetOptions().ok()?;
-        dlg.SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST).ok()?;
-        if let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(current), None) {
+        dlg.SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST)
+            .ok()?;
+        if let Ok(item) =
+            SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(current), None)
+        {
             let _ = dlg.SetFolder(&item);
         }
         let _ = dlg.SetTitle(w!("Save clips to"));
