@@ -97,7 +97,7 @@ pub fn window_info(hwnd: HWND) -> Option<WindowInfo> {
         let mut t = [0u16; 256];
         // Read the title directly: GetWindowTextW sends WM_GETTEXT to the other process and blocks if it's hung.
         let n = InternalGetWindowText(hwnd, &mut t);
-        let title = String::from_utf16_lossy(&t[..n.max(0) as usize]);
+        let title = String::from_utf16_lossy(&t[..(n.max(0) as usize).min(t.len())]);
         let mut r = RECT::default();
         let _ = GetWindowRect(hwnd, &mut r);
         let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
@@ -245,7 +245,8 @@ impl GpuProbe {
             let _ =
                 PdhGetFormattedCounterArrayW(self.c, PDH_FMT_DOUBLE, &mut size, &mut count, None);
             if size > 0 {
-                let mut buf = vec![0u8; size as usize];
+                // u64 storage: the items hold f64s and pointers, so the buffer must be 8-byte aligned.
+                let mut buf = vec![0u64; (size as usize).div_ceil(8)];
                 if PdhGetFormattedCounterArrayW(
                     self.c,
                     PDH_FMT_DOUBLE,

@@ -62,17 +62,18 @@ pub struct Painter {
     draws: Vec<(RECT, TextureId, u32, u32, i32)>,
     /// External textures (thumbnails, video frames) by user id.
     pub user: HashMap<u64, ID3D11ShaderResourceView>,
+    /// Pixels the last paint drew into (every mesh's extent, clipped), None if nothing.
+    pub bounds: Option<RECT>,
 }
 
 impl Painter {
     pub fn new(dev: &ID3D11Device, ctx: &ID3D11DeviceContext) -> Result<Painter> {
         unsafe {
-            let vsb = compile_shader(SHADER, "vs", "vs_5_0")?;
-            let psb = compile_shader(SHADER, "ps", "ps_5_0")?;
+            let (vsb, psb) = shader_bytecode()?;
             let mut vs = None;
-            dev.CreateVertexShader(&vsb, None, Some(&mut vs))?;
+            dev.CreateVertexShader(vsb, None, Some(&mut vs))?;
             let mut ps = None;
-            dev.CreatePixelShader(&psb, None, Some(&mut ps))?;
+            dev.CreatePixelShader(psb, None, Some(&mut ps))?;
             let elems = [
                 D3D11_INPUT_ELEMENT_DESC {
                     SemanticName: s!("POSITION"),
@@ -103,7 +104,7 @@ impl Painter {
                 },
             ];
             let mut layout = None;
-            dev.CreateInputLayout(&elems, &vsb, Some(&mut layout))?;
+            dev.CreateInputLayout(&elems, vsb, Some(&mut layout))?;
             let mut cb = None;
             dev.CreateBuffer(
                 &D3D11_BUFFER_DESC {
@@ -163,18 +164,29 @@ impl Painter {
                 idx: Vec::new(),
                 draws: Vec::new(),
                 user: HashMap::new(),
+                bounds: None,
             })
         }
     }
 
     fn update_texture(&mut self, id: TextureId, delta: &ImageDelta) -> Result<()> {
-        let (w, h, pixels): (u32, u32, Vec<u8>) = match &delta.image {
-            ImageData::Color(img) => (
-                img.resolution()[0] as u32,
-                img.resolution()[1] as u32,
-                img.pixels().iter().flat_map(|c| c.to_array()).collect(),
-            ),
+        // egui's pixels are already premultiplied RGBA8 in memory: upload them as they are (this used to copy
+        // the whole font atlas byte by byte into a new Vec on every upload).
+        let (w, h, pixels): (u32, u32, &[u8]) = match &delta.image {
+            ImageData::Color(img) => {
+                let px = img.pixels();
+                (
+                    img.resolution()[0] as u32,
+                    img.resolution()[1] as u32,
+                    // SAFETY: Color32 is #[repr(C)] around [u8; 4] (what to_array() returns), so the pixel slice
+                    // is exactly len * 4 initialised bytes.
+                    unsafe { std::slice::from_raw_parts(px.as_ptr() as *const u8, px.len() * 4) },
+                )
+            }
         };
+        if pixels.len() < w as usize * h as usize * 4 {
+            return Ok(());
+        }
         if let Some(pos) = delta.pos {
             if let Some(t) = self.textures.get(&id) {
                 let b = D3D11_BOX {
@@ -260,6 +272,7 @@ impl Painter {
         verts.clear();
         idx.clear();
         draws.clear();
+        let mut bounds: Option<RECT> = None;
         for p in prims {
             let Primitive::Mesh(m) = &p.primitive else {
                 continue;
@@ -278,11 +291,37 @@ impl Painter {
                 continue;
             }
             let base = verts.len() as i32;
-            verts.extend(m.vertices.iter().map(|v| Vtx {
-                pos: [v.pos.x * ppp, v.pos.y * ppp],
-                uv: [v.uv.x, v.uv.y],
-                col: v.color.to_array(),
+            let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+            verts.extend(m.vertices.iter().map(|v| {
+                let (x, y) = (v.pos.x * ppp, v.pos.y * ppp);
+                x0 = x0.min(x);
+                y0 = y0.min(y);
+                x1 = x1.max(x);
+                y1 = y1.max(y);
+                Vtx {
+                    pos: [x, y],
+                    uv: [v.uv.x, v.uv.y],
+                    col: v.color.to_array(),
+                }
             }));
+            // What this mesh can touch: its extent inside its clip.
+            let mb = RECT {
+                left: (x0.floor() as i32).max(r.left),
+                top: (y0.floor() as i32).max(r.top),
+                right: (x1.ceil() as i32).min(r.right),
+                bottom: (y1.ceil() as i32).min(r.bottom),
+            };
+            if mb.right > mb.left && mb.bottom > mb.top {
+                bounds = Some(match bounds {
+                    Some(b) => RECT {
+                        left: b.left.min(mb.left),
+                        top: b.top.min(mb.top),
+                        right: b.right.max(mb.right),
+                        bottom: b.bottom.max(mb.bottom),
+                    },
+                    None => mb,
+                });
+            }
             let start = idx.len() as u32;
             idx.extend_from_slice(&m.indices);
             draws.push((r, m.texture_id, start, m.indices.len() as u32, base));
@@ -333,14 +372,23 @@ impl Painter {
                     MinDepth: 0.0,
                     MaxDepth: 1.0,
                 }]));
+                // Most consecutive draws share the font atlas and often the clip: only rebind what changes.
+                let mut bound: Option<TextureId> = None;
+                let mut scissor: Option<RECT> = None;
                 for &(r, tid, start, count, base) in &draws {
-                    let srv = match tid {
-                        TextureId::Managed(_) => self.textures.get(&tid).map(|t| t.srv.clone()),
-                        TextureId::User(u) => self.user.get(&u).cloned(),
-                    };
-                    let Some(srv) = srv else { continue };
-                    ctx.RSSetScissorRects(Some(&[r]));
-                    ctx.PSSetShaderResources(0, Some(&[Some(srv)]));
+                    if bound != Some(tid) {
+                        let srv = match tid {
+                            TextureId::Managed(_) => self.textures.get(&tid).map(|t| &t.srv),
+                            TextureId::User(u) => self.user.get(&u),
+                        };
+                        let Some(srv) = srv else { continue };
+                        ctx.PSSetShaderResources(0, Some(&[Some(srv.clone())]));
+                        bound = Some(tid);
+                    }
+                    if scissor != Some(r) {
+                        ctx.RSSetScissorRects(Some(&[r]));
+                        scissor = Some(r);
+                    }
                     ctx.DrawIndexed(count, start, base);
                 }
                 ctx.PSSetShaderResources(0, Some(&[None]));
@@ -352,8 +400,22 @@ impl Painter {
         self.verts = verts;
         self.idx = idx;
         self.draws = draws;
+        self.bounds = bounds;
         Ok(())
     }
+}
+
+/// The overlay's shaders, compiled once per run instead of on every overlay open (D3DCompile is the slowest
+/// part of creating the painter).
+fn shader_bytecode() -> Result<(&'static [u8], &'static [u8])> {
+    static BC: std::sync::OnceLock<(Vec<u8>, Vec<u8>)> = std::sync::OnceLock::new();
+    if let Some((v, p)) = BC.get() {
+        return Ok((v, p));
+    }
+    let vs = compile_shader(SHADER, "vs", "vs_5_0")?;
+    let ps = compile_shader(SHADER, "ps", "ps_5_0")?;
+    let (v, p) = BC.get_or_init(|| (vs, ps));
+    Ok((v, p))
 }
 
 fn ensure_buffer(

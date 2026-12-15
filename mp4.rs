@@ -28,6 +28,7 @@ pub struct AudioTrack<'a> {
     pub enabled: bool,
 }
 
+#[derive(Clone, Copy)]
 pub struct Sample<'a> {
     pub data: SampleData<'a>,
     pub size: u32,
@@ -36,6 +37,7 @@ pub struct Sample<'a> {
 
 /// Sample bytes, straight from the replay buffer. Conversions happen while the file is written, one sample at a
 /// time, so a long save never holds a second copy of the clip in memory.
+#[derive(Clone, Copy)]
 pub enum SampleData<'a> {
     /// Written as is.
     Raw(&'a [u8]),
@@ -301,11 +303,14 @@ fn audio_stsd(bitrate: u32) -> Vec<u8> {
     full(b"stsd", 0, 0, &cat(&[1u32.to_be_bytes().to_vec(), entry]))
 }
 
+/// Writes the file. `reserve` is called once with the exact file size before anything is written, so the caller
+/// can allocate the space up front (one contiguous run on disk, and a full disk fails before any writing).
 pub fn write<W: Write>(
     out: &mut W,
     v: &VideoTrack,
     audio: &[AudioTrack],
     audio_bitrate: u32,
+    reserve: impl FnOnce(&mut W, u64) -> io::Result<()>,
 ) -> io::Result<u64> {
     const MOVIE_TS: u32 = 1000;
     let vts = v.fps * 1000;
@@ -343,7 +348,7 @@ pub fn write<W: Write>(
             order.push(((i as f64 * 1024.0) / 48000.0, ti + 1, i));
         }
     }
-    order.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap().then(a.1.cmp(&b.1)));
+    order.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
 
     let mut layouts: Vec<TrackLayout> = Vec::new();
     layouts.push(TrackLayout {
@@ -465,36 +470,24 @@ pub fn write<W: Write>(
             moov.len()
         )));
     }
+    reserve(out, off)?;
     out.write_all(&ftyp)?;
     out.write_all(&moov)?;
     out.write_all(&1u32.to_be_bytes())?;
     out.write_all(b"mdat")?;
     out.write_all(&(data_len + mdat_hdr).to_be_bytes())?;
-    let mut scratch = Vec::new();
     for &(_, t, i) in &order {
         let s = if t == 0 {
             &v.samples[i]
         } else {
             &audio[t - 1].samples[i]
         };
-        let bytes: &[u8] = match s.data {
-            SampleData::Raw(b) => b,
-            SampleData::AnnexB(b) => {
-                scratch.clear();
-                h264_avcc_into(b, &mut scratch);
-                &scratch
-            }
-            SampleData::Av1(b) => {
-                scratch.clear();
-                av1_strip_into(b, &mut scratch);
-                &scratch
-            }
-        };
+        // Converted straight into the writer's buffer: no scratch copy of each sample.
+        let n = write_sample(out, s.data)?;
         // The offsets in moov were laid out from these sizes: a mismatch would corrupt every later sample.
-        if bytes.len() != s.size as usize {
+        if n != s.size as usize {
             return Err(io::Error::other("sample size changed while writing"));
         }
-        out.write_all(bytes)?;
     }
     Ok(off)
 }
@@ -538,8 +531,48 @@ pub fn av1_stripped_len(b: &[u8]) -> Option<usize> {
     Some(n)
 }
 
-fn av1_strip_into(b: &[u8], out: &mut Vec<u8>) {
-    let _ = av1_kept(b, |o| out.extend_from_slice(o));
+/// Writes one sample in its MP4 form. Returns the number of bytes written.
+fn write_sample<W: Write>(out: &mut W, d: SampleData) -> io::Result<usize> {
+    let mut n = 0;
+    let mut err = None;
+    match d {
+        SampleData::Raw(b) => {
+            out.write_all(b)?;
+            n = b.len();
+        }
+        SampleData::AnnexB(b) => h264_nals(b, |nal| {
+            if nal[0] & 0x1f == 9 {
+                return true;
+            }
+            match out
+                .write_all(&(nal.len() as u32).to_be_bytes())
+                .and_then(|_| out.write_all(nal))
+            {
+                Ok(()) => {
+                    n += 4 + nal.len();
+                    true
+                }
+                Err(e) => {
+                    err = Some(e);
+                    false
+                }
+            }
+        }),
+        SampleData::Av1(b) => {
+            let _ = av1_kept(b, |o| {
+                if err.is_none() {
+                    match out.write_all(o) {
+                        Ok(()) => n += o.len(),
+                        Err(e) => err = Some(e),
+                    }
+                }
+            });
+        }
+    }
+    match err {
+        Some(e) => Err(e),
+        None => Ok(n),
+    }
 }
 
 fn leb128(b: &[u8]) -> Option<(u64, usize)> {
@@ -565,9 +598,10 @@ pub fn av1_seq_header(b: &[u8]) -> Option<Vec<u8>> {
         }
         let q0 = p + 1 + ext as usize;
         let (len, n) = leb128(b.get(q0..)?)?;
-        let end = q0 + n + len as usize;
+        let end = (q0 + n).checked_add(usize::try_from(len).ok()?)?;
         if ty == 1 {
-            return Some(b[p..end.min(b.len())].to_vec());
+            // Only a complete OBU: av1c() parses it.
+            return b.get(p..end).map(|o| o.to_vec());
         }
         p = end;
     }
@@ -671,12 +705,12 @@ impl Bits<'_> {
 
 /// av1C payload (4 bytes + the sequence header OBU), from a sequence header OBU.
 pub fn av1c(seq: &[u8]) -> Vec<u8> {
-    let ext = seq[0] & 4 != 0;
+    let ext = seq.first().is_some_and(|&h| h & 4 != 0);
     let mut q = 1 + ext as usize;
-    let (_, n) = leb128(&seq[q..]).unwrap_or((0, 1));
+    let (_, n) = leb128(seq.get(q..).unwrap_or(&[])).unwrap_or((0, 1));
     q += n;
     let mut r = Bits {
-        b: &seq[q..],
+        b: seq.get(q..).unwrap_or(&[]),
         pos: 0,
     };
     let profile = r.get(3);
@@ -781,16 +815,6 @@ pub fn h264_avcc_len(b: &[u8]) -> usize {
         true
     });
     n
-}
-
-fn h264_avcc_into(b: &[u8], out: &mut Vec<u8>) {
-    h264_nals(b, |nal| {
-        if nal[0] & 0x1f != 9 {
-            out.extend_from_slice(&(nal.len() as u32).to_be_bytes());
-            out.extend_from_slice(nal);
-        }
-        true
-    });
 }
 
 /// The SPS and PPS of an access unit (they come before its first slice, so the search stops there).

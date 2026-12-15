@@ -54,7 +54,6 @@ pub const WM_APP_PADCONN: u32 = WM_APP + 6;
 const MAIN_CLASS: PCWSTR = w!("InstantReplayMain");
 const HK_SAVE: i32 = 1;
 const HK_OVERLAY: i32 = 2;
-const TIMER_TIP: usize = 1;
 
 const ID_OPEN: u32 = 1;
 const ID_SAVE: u32 = 2;
@@ -240,6 +239,7 @@ fn main() {
 
         with_app(|a| {
             a.add_tray();
+            a.update_tip();
             a.register_hotkeys();
             a.apply_startup();
         });
@@ -253,7 +253,6 @@ fn main() {
             WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
         );
         with_app(|a| a.engine.send(Cmd::Foreground(GetForegroundWindow())));
-        SetTimer(Some(hwnd), TIMER_TIP, 2000, None);
         if first_run {
             with_app(|a| {
                 let hk = a.settings.hotkey_overlay.label();
@@ -369,12 +368,26 @@ impl App {
                 } else {
                     qpc_now()
                 };
-                self.engine.send(Cmd::Save { secs, end_qpc });
+                self.engine.send(Cmd::Save {
+                    secs: Some(secs),
+                    end_qpc,
+                });
                 let d = secs.round() as u32;
                 if d != self.settings.last_duration_secs {
                     self.settings.last_duration_secs = d;
                     self.settings.save();
                 }
+                self.close_overlay();
+            }
+            Action::SaveFull => {
+                // Everything in the buffer, ending where a timed save would. Not remembered as the last length:
+                // it isn't one, and the overlay should still open on the length used before.
+                let end_qpc = if self.settings.pause_while_overlay {
+                    self.opened_qpc
+                } else {
+                    qpc_now()
+                };
+                self.engine.send(Cmd::Save { secs: None, end_qpc });
                 self.close_overlay();
             }
             Action::ApplySettings => {
@@ -400,6 +413,8 @@ impl App {
         self.pad.configure(&self.settings);
         if let Some(o) = &mut self.overlay {
             o.ui.settings = self.settings.clone();
+            // Show it (a newly picked folder, say) now rather than at the next input.
+            o.wake();
         }
     }
 
@@ -454,7 +469,7 @@ impl App {
     fn quick_save(&mut self) {
         let secs = self.settings.quick_save_secs as f64;
         self.engine.send(Cmd::Save {
-            secs,
+            secs: Some(secs),
             end_qpc: qpc_now(),
         });
     }
@@ -760,11 +775,12 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 LRESULT(0)
             }
             WM_ENGINE_EVENT => {
-                with_app(|a| a.on_engine_events());
-                LRESULT(0)
-            }
-            WM_TIMER if w.0 == TIMER_TIP => {
-                with_app(|a| a.update_tip());
+                // Saves finished, or a status change the tray tooltip shows (the engine posts only on a change, so
+                // there is no timer waking this thread every 2 s).
+                with_app(|a| {
+                    a.on_engine_events();
+                    a.update_tip();
+                });
                 LRESULT(0)
             }
             WM_QUERYENDSESSION => LRESULT(1),

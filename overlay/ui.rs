@@ -83,6 +83,8 @@ pub enum Screen {
 
 pub enum Action {
     Save(f64),
+    /// Everything in the buffer (the "Full video" tile).
+    SaveFull,
     Close,
     ApplySettings,
     ChooseFolder,
@@ -115,6 +117,8 @@ pub struct UiState {
     pub status: Status,
     pub clips: Vec<Clip>,
     pub thumbs: HashMap<PathBuf, (u64, u32, u32)>,
+    /// Clips on or near the screen that have no thumbnail yet (the overlay requests them after the frame).
+    pub want_thumbs: Vec<PathBuf>,
     pub player: Option<PlayerView>,
     pub player_clip: Option<Clip>,
     pub mics: Vec<crate::audio::Endpoint>,
@@ -130,16 +134,20 @@ pub struct UiState {
     scroll: f32,
     pub open_buffered: f64,
     pub player_full: bool,
+    /// Where the player's scrub bar is being dragged to.
+    scrub: Option<f64>,
     /// The overlay screen's size in pixels (for the length estimate).
     pub native: (u32, u32),
 }
 
 const CHIPS: [f64; 7] = [15.0, 30.0, 60.0, 120.0, 300.0, 900.0, 1800.0];
+/// The fixed lengths plus the "Full video" tile at the end of the row.
+const TILES: usize = CHIPS.len() + 1;
 
 impl UiState {
     pub fn new(settings: Settings, status: Status) -> UiState {
         let dur = settings.last_duration_secs as f64;
-        let open_buffered = status.buffered_secs;
+        let open_buffered = status.buffered_now();
         UiState {
             screen: Screen::Main,
             dur,
@@ -147,6 +155,7 @@ impl UiState {
             status,
             clips: Vec::new(),
             thumbs: HashMap::new(),
+            want_thumbs: Vec::new(),
             player: None,
             player_clip: None,
             mics: Vec::new(),
@@ -161,6 +170,7 @@ impl UiState {
             scroll: 0.0,
             open_buffered,
             player_full: false,
+            scrub: None,
             native: (1920, 1080),
         }
     }
@@ -171,7 +181,7 @@ impl UiState {
         if self.settings.pause_while_overlay {
             self.open_buffered
         } else {
-            self.status.buffered_secs.max(self.open_buffered)
+            self.status.buffered_now().max(self.open_buffered)
         }
     }
 
@@ -500,9 +510,12 @@ pub fn home_focus(st: &UiState) -> Id {
 /// The space above the save bar, where settings, clips and the player open.
 fn upper_area(screen: Rect, bar_h: f32) -> Rect {
     let m = (screen.width() * 0.025).clamp(12.0, 40.0);
+    // Panels sit clear of the bar's dark fade (which starts well above the bar and made them look lower than
+    // they are), giving way on short screens.
+    let lift = (screen.height() * 0.04).clamp(12.0, 44.0);
     Rect::from_min_max(
         pos2(screen.min.x + m, screen.min.y + m),
-        pos2(screen.max.x - m, screen.max.y - bar_h - 12.0),
+        pos2(screen.max.x - m, screen.max.y - bar_h - 12.0 - lift),
     )
 }
 
@@ -572,7 +585,7 @@ fn glow(ui: &Ui, r: Rect, radius: f32, t: f32) {
 
 pub fn draw(ctx: &egui::Context, st: &mut UiState, nav: &mut Nav) {
     let screen = ctx.content_rect();
-    let lay = bar_layout(screen, CHIPS.len());
+    let lay = bar_layout(screen, TILES);
     egui::Area::new(Id::unique("root"))
         .fixed_pos(Pos2::ZERO)
         .order(egui::Order::Background)
@@ -600,7 +613,7 @@ pub fn draw(ctx: &egui::Context, st: &mut UiState, nav: &mut Nav) {
                 None
             };
             if st.screen == Screen::Main {
-                main_bar(
+                let open = main_bar(
                     ui,
                     st,
                     nav,
@@ -608,17 +621,18 @@ pub fn draw(ctx: &egui::Context, st: &mut UiState, nav: &mut Nav) {
                     true,
                     click_pos.is_some_and(|p| !lay.bar.contains(p)),
                 );
+                if let Some(target) = open {
+                    bar_open(st, nav, target);
+                }
                 return;
             }
+            let mut bar_req = None;
             if !full_player {
-                // The bar stays in view, inactive, under whatever is open above it.
-                ui.scope(|ui| {
-                    ui.disable();
-                    ui.multiply_opacity(0.4);
-                    let mut idle = Nav::new();
-                    idle.keyboard_mode = false;
-                    main_bar(ui, st, &mut idle, &lay, false, false);
-                });
+                // The bar stays fully drawn and usable with the mouse beside an open panel (save, switch between
+                // clips and settings, close). The controller and keyboard stay in the panel: B / Esc backs out.
+                let mut idle = Nav::new();
+                idle.keyboard_mode = false;
+                bar_req = main_bar(ui, st, &mut idle, &lay, false, false);
             }
             let area = if full_player {
                 screen
@@ -631,12 +645,42 @@ pub fn draw(ctx: &egui::Context, st: &mut UiState, nav: &mut Nav) {
                 Screen::Player => player_screen(ui, st, nav, area),
                 Screen::Main => None,
             };
+            // One click outside both the panel and the bar hides the overlay (the panel's X only closes the panel).
             if let (Some(p), Some(panel)) = (click_pos, panel) {
-                if !panel.contains(p) && !full_player {
-                    close_screen(st, nav);
+                if !panel.contains(p) && !lay.bar.contains(p) && !full_player {
+                    st.actions.push(Action::Close);
                 }
             }
+            if let Some(target) = bar_req {
+                bar_open(st, nav, target);
+            }
         });
+}
+
+/// The bar's clips or settings button: opens that panel, or closes it if it is the one open.
+fn bar_open(st: &mut UiState, nav: &mut Nav, target: Screen) {
+    let same = match target {
+        Screen::Library => st.screen == Screen::Library,
+        Screen::Settings(_) => matches!(st.screen, Screen::Settings(_)),
+        _ => false,
+    };
+    if same {
+        close_screen(st, nav);
+        return;
+    }
+    st.app_picker = None;
+    st.capturing_hotkey = None;
+    st.delete_armed = None;
+    if st.screen == Screen::Player {
+        // Leaving the player for another panel: stop it (it would keep playing, unseen).
+        st.actions.push(Action::StopPlayer);
+        st.player_full = false;
+    }
+    match target {
+        Screen::Library => open_library(st, nav),
+        Screen::Settings(_) => open_settings(st, nav),
+        _ => {}
+    }
 }
 
 /// Leaves the open screen: the player goes back to the clips, everything else home.
@@ -648,7 +692,13 @@ fn close_screen(st: &mut UiState, nav: &mut Nav) {
         st.actions.push(Action::StopPlayer);
         st.player_full = false;
         st.screen = Screen::Library;
-        nav.reset(Some(Id::unique(("clip", 0usize))));
+        // Back on the clip that was playing (the list keeps its scroll), not the first one.
+        let i = st
+            .player_clip
+            .as_ref()
+            .and_then(|c| st.clips.iter().position(|x| x.path == c.path))
+            .unwrap_or(0);
+        nav.reset(Some(Id::unique(("clip", i))));
     } else {
         st.screen = Screen::Main;
         nav.reset(Some(home_focus(st)));
@@ -747,26 +797,28 @@ fn status_line(ui: &Ui, st: &UiState, pos: Pos2, max_w: f32) -> f32 {
         clip.galley(pos2(x + 22.0, pos.y - g.size().y / 2.0), g, TEXT_DIM);
         x += 22.0 + w;
     }
-    if s.recording && !s.paused {
-        // Keeps the buffered length current. The dot no longer pulses: an animation meant redrawing the whole
-        // monitor-sized overlay 10 times a second over the game.
-        ui.ctx()
-            .request_repaint_after(std::time::Duration::from_millis(1000));
-    }
+    // The buffered length is kept current by the overlay itself: it repaints when the shown second changes.
     x.min(pos.x + max_w)
+}
+
+/// The buffered length as "1h 02m 05s", leaving out leading units that are zero ("2m 05s", "7s").
+pub fn fmt_buffered(secs: f64) -> String {
+    let b = secs.max(0.0) as u64;
+    let (h, m, s) = (b / 3600, (b / 60) % 60, b % 60);
+    if h > 0 {
+        format!("{h}h {m:02}m {s:02}s")
+    } else if m > 0 {
+        format!("{m}m {s:02}s")
+    } else {
+        format!("{s}s")
+    }
 }
 
 /// Live buffer: time held, and how full the memory limit is.
 fn buffer_meter(ui: &Ui, st: &UiState, r: Rect) {
     let s = &st.status;
     let p = ui.painter();
-    let b = s.buffered_secs.max(0.0) as u64;
-    let label = format!(
-        "{:02}:{:02}:{:02} buffered",
-        b / 3600,
-        (b / 60) % 60,
-        b % 60
-    );
+    let label = format!("{} buffered", fmt_buffered(s.buffered_now()));
     let g = p.layout_no_wrap(label, bold(15.0), TEXT);
     let tw = g.size().x;
     p.galley(pos2(r.min.x, r.center().y - g.size().y / 2.0), g, TEXT);
@@ -801,6 +853,7 @@ fn buffer_meter(ui: &Ui, st: &UiState, r: Rect) {
 }
 
 /// The save bar along the bottom of the screen. `live` is false while another screen is open above it.
+/// Returns the panel its clips / settings button asked for (opened by the caller, with the real navigation).
 fn main_bar(
     ui: &mut Ui,
     st: &mut UiState,
@@ -808,7 +861,8 @@ fn main_bar(
     lay: &BarLayout,
     live: bool,
     outside_clicked: bool,
-) {
+) -> Option<Screen> {
+    let mut open = None;
     if live && outside_clicked {
         st.actions.push(Action::Close);
     }
@@ -850,7 +904,7 @@ fn main_bar(
         false,
         true,
     ) {
-        open_library(st, nav);
+        open = Some(Screen::Library);
     }
     if button(
         ui,
@@ -862,7 +916,7 @@ fn main_bar(
         false,
         true,
     ) {
-        open_settings(st, nav);
+        open = Some(Screen::Settings(Tab::Video));
     }
     if button(
         ui,
@@ -877,14 +931,15 @@ fn main_bar(
         st.actions.push(Action::Close);
     }
 
-    // Tiles: each saves that much on click.
-    let list = &CHIPS;
+    // Tiles: each saves that much on click; the last one saves the whole buffer.
     let top = ya + 22.0 + if lay.meter_row { 34.0 } else { 0.0 } + 16.0;
-    let rows_n = list.len().div_ceil(lay.per_row);
-    for (i, &secs) in list.iter().enumerate() {
+    let rows_n = TILES.div_ceil(lay.per_row);
+    for i in 0..TILES {
+        let full = i == CHIPS.len();
+        let secs = if full { buffered } else { CHIPS[i] };
         let (row, col) = (i / lay.per_row, i % lay.per_row);
         let in_row = if row + 1 == rows_n {
-            list.len() - row * lay.per_row
+            TILES - row * lay.per_row
         } else {
             lay.per_row
         };
@@ -913,26 +968,42 @@ fn main_bar(
             ring(ui, nav, r, true, 16.0);
         }
         let col_main = if enabled { TEXT } else { TEXT_OFF };
-        ui.painter().text(
-            r.center(),
-            Align2::CENTER_CENTER,
-            format!("Last {}", fmt_short(secs)),
-            bold(19.0),
-            col_main,
-        );
+        if full {
+            // How much that is right now (a little more may be recorded by the time it saves; the start can
+            // also move up to one key frame later, to the first frame that can be decoded).
+            ui.painter().text(
+                r.center(),
+                Align2::CENTER_CENTER,
+                "Full video",
+                bold(19.0),
+                col_main,
+            );
+        } else {
+            ui.painter().text(
+                r.center(),
+                Align2::CENTER_CENTER,
+                format!("Last {}", fmt_short(secs)),
+                bold(19.0),
+                col_main,
+            );
+        }
         if enabled && (resp.clicked() || act) {
-            st.dur = secs;
-            st.actions.push(Action::Save(secs));
+            if full {
+                st.actions.push(Action::SaveFull);
+            } else {
+                st.dur = secs;
+                st.actions.push(Action::Save(secs));
+            }
         }
     }
     if !live {
-        return;
+        return open;
     }
     if nav.input.alt2 {
-        open_library(st, nav);
+        open = Some(Screen::Library);
     }
     if nav.input.menu {
-        open_settings(st, nav);
+        open = Some(Screen::Settings(Tab::Video));
     }
     if nav.input.back {
         st.actions.push(Action::Close);
@@ -967,6 +1038,7 @@ fn main_bar(
             TEXT_OFF,
         );
     }
+    open
 }
 
 fn open_library(st: &mut UiState, nav: &mut Nav) {
@@ -2049,6 +2121,7 @@ fn library_screen(ui: &mut Ui, st: &mut UiState, nav: &mut Nav, area: Rect) -> O
     let mut play = None;
     let mut delete = None;
     let mut reveal = None;
+    let mut want = Vec::new();
     for (i, clip) in st.clips.iter().enumerate() {
         let (row, col) = (i / cols, i % cols);
         let cr = Rect::from_min_size(
@@ -2061,11 +2134,24 @@ fn library_screen(ui: &mut Ui, st: &mut UiState, nav: &mut Nav, area: Rect) -> O
         let id = Id::unique(("clip", i));
         let (focused, act) = nav.item(id, cr, Kind::Button);
         if focused && nav.show_ring() {
+            let before = st.scroll;
             if cr.max.y > area.max.y {
                 st.scroll = (st.scroll + cr.max.y - area.max.y).min(max_scroll);
             } else if cr.min.y < area.min.y {
                 st.scroll = (st.scroll - (area.min.y - cr.min.y)).max(0.0);
             }
+            if st.scroll != before {
+                // Cards before this one were placed at the old scroll: draw again at once, or the torn grid
+                // stays up until the next input (the overlay only redraws when asked).
+                ui.ctx().request_repaint();
+            }
+        }
+        // Thumbnails for what's on screen and a screen's worth either side (ready before a scroll reaches them).
+        if cr.max.y > area.min.y - area.height()
+            && cr.min.y < area.max.y + area.height()
+            && !st.thumbs.contains_key(&clip.path)
+        {
+            want.push(clip.path.clone());
         }
         if cr.max.y < area.min.y - 10.0 || cr.min.y > area.max.y + 10.0 {
             continue;
@@ -2187,7 +2273,7 @@ fn library_screen(ui: &mut Ui, st: &mut UiState, nav: &mut Nav, area: Rect) -> O
                 TEXT,
             );
             if dr.clicked() {
-                delete = Some((clip.path.clone(), armed));
+                delete = Some((clip.path.clone(), armed, i));
             }
         }
         if resp.clicked() && !on_del {
@@ -2208,13 +2294,14 @@ fn library_screen(ui: &mut Ui, st: &mut UiState, nav: &mut Nav, area: Rect) -> O
             play = Some(clip.clone());
         }
         if focused && nav.input.alt {
-            delete = Some((clip.path.clone(), armed));
+            delete = Some((clip.path.clone(), armed, i));
         }
         if focused && nav.input.alt2 {
             reveal = Some(clip.path.clone());
         }
     }
     ui.set_clip_rect(old_clip);
+    st.want_thumbs = want;
     let hint = if st.pad_connected {
         "Ⓐ play    Ⓧ delete    Ⓨ show in folder    Ⓑ close"
     } else {
@@ -2227,10 +2314,14 @@ fn library_screen(ui: &mut Ui, st: &mut UiState, nav: &mut Nav, area: Rect) -> O
         font(13.0),
         TEXT_OFF,
     );
-    if let Some((p, armed)) = delete {
+    if let Some((p, armed, i)) = delete {
         if armed {
             st.actions.push(Action::Delete(p));
             st.delete_armed = None;
+            // The focus stays on the same slot (the next clip moves up into it); the last clip hands it back.
+            if nav.focus == Some(Id::unique(("clip", i))) && i + 1 == st.clips.len() && i > 0 {
+                nav.set_focus(Id::unique(("clip", i - 1)));
+            }
         } else {
             st.delete_armed = Some((p, Instant::now()));
         }
@@ -2321,7 +2412,10 @@ fn player_screen(ui: &mut Ui, st: &mut UiState, nav: &mut Nav, area: Rect) -> Op
             ui.painter().add(mesh);
             let click = ui.interact(vr, Id::unique("vclick"), Sense::click());
             if click.double_clicked() {
+                // The first click of the pair already toggled play: undo that, so a double click only changes
+                // the size (it used to pause the clip as well).
                 st.player_full = !st.player_full;
+                st.actions.push(Action::TogglePlay);
             } else if click.clicked() {
                 st.actions.push(Action::TogglePlay);
             }
@@ -2472,7 +2566,13 @@ fn player_screen(ui: &mut Ui, st: &mut UiState, nav: &mut Nav, area: Rect) -> Op
     if vresp.drag_stopped() || vresp.clicked() || (vfocus && nav.adjust != 0) {
         st.actions.push(Action::ApplySettings);
     }
-    let time = format!("{} / {}", fmt_duration(pv.time), fmt_duration(pv.duration));
+    // While the scrub bar is dragged the knob and time follow the pointer, not the player catching up.
+    let shown_t = st.scrub.unwrap_or(pv.time);
+    let time = format!(
+        "{} / {}",
+        fmt_elapsed(shown_t, pv.duration),
+        fmt_duration(pv.duration)
+    );
     let time_w = galley_w(ui, &time, bold(15.0));
     let bar = Rect::from_min_max(
         pos2(pp.max.x + 20.0, cy - 22.0),
@@ -2488,7 +2588,7 @@ fn player_screen(ui: &mut Ui, st: &mut UiState, nav: &mut Nav, area: Rect) -> Op
     ui.painter()
         .rect_filled(track, CornerRadius::same(3), PANEL_HI);
     let f = if pv.duration > 0.0 {
-        (pv.time / pv.duration).clamp(0.0, 1.0) as f32
+        (shown_t / pv.duration).clamp(0.0, 1.0) as f32
     } else {
         0.0
     };
@@ -2518,10 +2618,18 @@ fn player_screen(ui: &mut Ui, st: &mut UiState, nav: &mut Nav, area: Rect) -> Op
         bold(15.0),
         TEXT,
     );
+    let mut scrub = None;
     if let Some(pos) = resp.interact_pointer_pos() {
         if resp.dragged() || resp.clicked() {
             let f = ((pos.x - track.min.x) / track.width()).clamp(0.0, 1.0) as f64;
-            st.actions.push(Action::Seek(f * pv.duration));
+            let t = f * pv.duration;
+            // Seek only when the pointer actually moved along the bar (dragging used to seek every frame).
+            if st.scrub != Some(t) {
+                st.actions.push(Action::Seek(t));
+            }
+            if resp.dragged() {
+                scrub = Some(t);
+            }
         }
     }
     if focused && nav.adjust != 0 {
@@ -2532,14 +2640,24 @@ fn player_screen(ui: &mut Ui, st: &mut UiState, nav: &mut Nav, area: Rect) -> Op
         st.actions
             .push(Action::Seek(pv.time + nav.input.page as f64 * 30.0));
     }
-    // A paused clip only needs to catch up with seeks: no 60 Hz redraw of an unchanging picture.
-    ui.ctx()
-        .request_repaint_after(std::time::Duration::from_millis(if pv.playing {
-            16
-        } else {
-            100
-        }));
+    // New video frames are drawn as they arrive (the overlay polls the player and paints only when the picture
+    // changed), so this only keeps the time label moving through long-held frames. A paused clip asks for nothing.
+    if pv.playing {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(250));
+    }
+    st.scrub = scrub;
     Some(r)
+}
+
+/// Elapsed time for the player: whole seconds counted down (so 29.6 s still reads 0:29 while it plays), and the
+/// clip's length itself once it reaches the end, so the two figures always agree at the finish.
+fn fmt_elapsed(t: f64, duration: f64) -> String {
+    if duration > 0.0 && t >= duration - 0.05 {
+        fmt_duration(duration)
+    } else {
+        fmt_duration(t.floor())
+    }
 }
 
 /// Mouse wheel notches this frame (positive = up).

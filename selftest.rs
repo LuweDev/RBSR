@@ -71,7 +71,7 @@ pub fn run(secs: u32, dir: &str, extra: &[String]) -> bool {
     }
     let want = (secs as f64 - 3.0).max(2.0);
     e.send(Cmd::Save {
-        secs: want,
+        secs: Some(want),
         end_qpc: qpc_now(),
     });
     let mut ok = false;

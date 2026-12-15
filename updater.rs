@@ -7,12 +7,21 @@ use windows::core::*;
 
 pub const REPO: &str = "LuweDev/RBSR";
 
+/// The release's exe as the GitHub API lists it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Asset {
+    pub url: String,
+    pub size: u64,
+    /// SHA-256 of the file (GitHub's `digest` field), when the API gives one.
+    pub sha256: Option<[u8; 32]>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum State {
     Idle,
     Checking,
     UpToDate,
-    Available { version: String, url: String },
+    Available { version: String, asset: Asset },
     Installing,
     Failed(String),
 }
@@ -34,9 +43,9 @@ pub fn check(install: bool) {
     }
     set(State::Checking);
     std::thread::spawn(move || match latest() {
-        Ok(Some((version, url))) => {
+        Ok(Some((version, asset))) => {
             crate::log!("update: {version} available");
-            set(State::Available { version, url });
+            set(State::Available { version, asset });
             if install {
                 self::install();
             }
@@ -51,11 +60,11 @@ pub fn check(install: bool) {
 
 /// Downloads the available version, replaces this exe and restarts into it.
 pub fn install() {
-    let State::Available { url, .. } = state() else {
+    let State::Available { asset, .. } = state() else {
         return;
     };
     set(State::Installing);
-    std::thread::spawn(move || match download_and_swap(&url) {
+    std::thread::spawn(move || match download_and_swap(&asset) {
         Ok(()) => {}
         Err(e) if e == SAME_EXE => {
             // A release whose exe is this one under a higher tag: installing it would restart into the
@@ -91,11 +100,11 @@ pub fn cli_check(repo: Option<&str>) -> bool {
     }
 }
 
-fn latest() -> std::result::Result<Option<(String, String)>, String> {
+fn latest() -> std::result::Result<Option<(String, Asset)>, String> {
     latest_from(REPO)
 }
 
-fn latest_from(repo: &str) -> std::result::Result<Option<(String, String)>, String> {
+fn latest_from(repo: &str) -> std::result::Result<Option<(String, Asset)>, String> {
     let body = get(&format!(
         "https://api.github.com/repos/{repo}/releases/latest"
     ))?;
@@ -108,7 +117,7 @@ fn latest_from(repo: &str) -> std::result::Result<Option<(String, String)>, Stri
     if !newer(&tag, env!("CARGO_PKG_VERSION")) {
         return Ok(None);
     }
-    let url = v["assets"]
+    let asset = v["assets"]
         .as_array()
         .and_then(|a| {
             a.iter().find(|x| {
@@ -117,9 +126,49 @@ fn latest_from(repo: &str) -> std::result::Result<Option<(String, String)>, Stri
                     .is_some_and(|n| n.to_ascii_lowercase().ends_with(".exe"))
             })
         })
-        .and_then(|x| x["browser_download_url"].as_str())
         .ok_or("no .exe in the release")?;
-    Ok(Some((tag, url.to_string())))
+    let url = asset["browser_download_url"]
+        .as_str()
+        .ok_or("no download url")?;
+    // Only ever download from this repository's own release files.
+    if !url.starts_with(&format!("https://github.com/{repo}/releases/download/")) {
+        return Err(format!("unexpected download url {url}"));
+    }
+    let size = asset["size"].as_u64().ok_or("no asset size")?;
+    let sha256 = asset["digest"]
+        .as_str()
+        .and_then(|d| d.strip_prefix("sha256:"))
+        .and_then(parse_sha256);
+    Ok(Some((
+        tag,
+        Asset {
+            url: url.to_string(),
+            size,
+            sha256,
+        },
+    )))
+}
+
+fn parse_sha256(hex: &str) -> Option<[u8; 32]> {
+    if hex.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = u8::from_str_radix(hex.get(i * 2..i * 2 + 2)?, 16).ok()?;
+    }
+    Some(out)
+}
+
+fn sha256(data: &[u8]) -> std::result::Result<[u8; 32], String> {
+    use windows::Win32::Security::Cryptography::{BCRYPT_SHA256_ALG_HANDLE, BCryptHash};
+    let mut out = [0u8; 32];
+    let st = unsafe { BCryptHash(BCRYPT_SHA256_ALG_HANDLE, None, data, &mut out) };
+    if st.is_ok() {
+        Ok(out)
+    } else {
+        Err(format!("SHA-256 failed ({:#x})", st.0))
+    }
 }
 
 fn newer(a: &str, b: &str) -> bool {
@@ -134,10 +183,26 @@ fn newer(a: &str, b: &str) -> bool {
 
 const SAME_EXE: &str = "same exe";
 
-fn download_and_swap(url: &str) -> std::result::Result<(), String> {
-    let data = get(url)?;
+fn download_and_swap(asset: &Asset) -> std::result::Result<(), String> {
+    let data = get(&asset.url)?;
     if data.len() < 100_000 || &data[..2] != b"MZ" {
         return Err("download is not an exe".into());
+    }
+    // A cut-off or altered download must never replace the working exe.
+    if data.len() as u64 != asset.size {
+        return Err(format!(
+            "download is {} bytes, the release lists {}",
+            data.len(),
+            asset.size
+        ));
+    }
+    match &asset.sha256 {
+        Some(want) => {
+            if sha256(&data)? != *want {
+                return Err("download does not match the release's SHA-256".into());
+            }
+        }
+        None => crate::log!("update: the release lists no SHA-256, checked the size only"),
     }
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     if std::fs::read(&exe).is_ok_and(|cur| cur == data) {

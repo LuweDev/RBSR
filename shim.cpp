@@ -268,7 +268,16 @@ struct Amf final : Encoder {
         auto initFn = (AMFInit_Fn)GetProcAddress(lib, AMF_INIT_FUNCTION_NAME);
         if (!initFn) { setErr(err, len, "AMFInit missing"); return false; }
         AMF_RESULT r = initFn(AMF_FULL_VERSION, &factory);
-        if (r != AMF_OK) { setErr(err, len, "AMFInit failed (%d)", (int)r); return false; }
+        if (r != AMF_OK) {
+            // Name both versions so a driver older than the SDK headers is obvious in the log.
+            amf_uint64 rt = 0;
+            auto queryFn = (AMFQueryVersion_Fn)GetProcAddress(lib, AMF_QUERY_VERSION_FUNCTION_NAME);
+            if (queryFn) queryFn(&rt);
+            setErr(err, len, "AMFInit failed (%d): runtime %u.%u.%u, built for %u.%u.%u", (int)r,
+                   (unsigned)AMF_GET_MAJOR_VERSION(rt), (unsigned)AMF_GET_MINOR_VERSION(rt), (unsigned)AMF_GET_SUBMINOR_VERSION(rt),
+                   (unsigned)AMF_VERSION_MAJOR, (unsigned)AMF_VERSION_MINOR, (unsigned)AMF_VERSION_RELEASE);
+            return false;
+        }
         if ((r = factory->CreateContext(&ctx)) != AMF_OK) { setErr(err, len, "AMF CreateContext (%d)", (int)r); return false; }
         if ((r = ctx->InitDX11(dev)) != AMF_OK) { setErr(err, len, "AMF InitDX11 (%d)", (int)r); return false; }
         const wchar_t* id = cfg.codec == 1 ? AMFVideoEncoder_HEVC : cfg.codec == 2 ? AMFVideoEncoder_AV1 : AMFVideoEncoderVCE_AVC;
@@ -738,7 +747,12 @@ void* ir_enc_create(ID3D11Device* dev, const IrEncConfig* cfg, ID3D11Texture2D**
 }
 
 int32_t ir_enc_encode(void* h, int32_t slot, uint64_t frameIdx, int32_t forceKey) {
-    try { return static_cast<Encoder*>(h)->encode(slot, frameIdx, forceKey != 0) ? 1 : 0; } catch (...) { return 0; }
+    auto* e = static_cast<Encoder*>(h);
+    if (slot < 0 || (size_t)slot >= e->pool.size()) {
+        e->lastError = "slot " + std::to_string(slot) + " out of range (pool " + std::to_string(e->pool.size()) + ")";
+        return 0;
+    }
+    try { return e->encode(slot, frameIdx, forceKey != 0) ? 1 : 0; } catch (...) { e->lastError = "exception during encode"; return 0; }
 }
 
 void ir_enc_flush(void* h) {

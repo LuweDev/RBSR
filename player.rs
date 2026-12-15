@@ -23,12 +23,34 @@ pub struct Player {
     pub texture: Option<(ID3D11Texture2D, ID3D11ShaderResourceView, u32, u32)>,
     /// Presentation time of the frame in `texture`.
     shown_pts: Option<i64>,
+    /// Seconds of decode lead-in at the start of the file that the clip's edit list hides.
+    ///
+    /// A clip starts on the key frame before the requested start, and the edit list skips the frames up to it.
+    /// Media Foundation's MP4 source ignores edit lists: it played those frames too (a 30 s clip ran for 31 s and
+    /// the time read 0:31 / 0:30). The player applies the edit itself: playback starts at the lead-in's end, and
+    /// times, seeks and the duration are all on the clip's own timeline.
+    lead_in: f64,
+    /// Waiting to jump past the lead-in (the source must load first).
+    start_pending: bool,
 }
 
 impl Player {
     pub fn open(dev: &ID3D11Device, path: &std::path::Path) -> Result<Player> {
         unsafe {
             let _ = MFStartup(MF_VERSION, MFSTARTUP_FULL);
+        }
+        let r = Self::open_inner(dev, path);
+        if r.is_err() {
+            // No Player to drop: balance the MFStartup here.
+            unsafe {
+                let _ = MFShutdown();
+            }
+        }
+        r
+    }
+
+    fn open_inner(dev: &ID3D11Device, path: &std::path::Path) -> Result<Player> {
+        unsafe {
             let mut token = 0u32;
             let mut manager = None;
             MFCreateDXGIDeviceManager(&mut token, &mut manager)?;
@@ -47,6 +69,7 @@ impl Player {
                 DXGI_FORMAT_B8G8R8A8_UNORM.0 as u32,
             )?;
             let engine = factory.CreateInstance(0, &attrs)?;
+            let lead_in = edit_lead_in(path).unwrap_or(0.0);
             let url = BSTR::from(path.to_string_lossy().as_ref());
             engine.SetSource(&url)?;
             engine.Play()?;
@@ -56,6 +79,8 @@ impl Player {
                 dev: dev.clone(),
                 texture: None,
                 shown_pts: None,
+                lead_in,
+                start_pending: lead_in > 0.0,
             })
         }
     }
@@ -63,9 +88,23 @@ impl Player {
     /// Copies the current frame into our texture if a new one is due. Returns true if the texture changed.
     pub fn update(&mut self) -> bool {
         unsafe {
+            if self.start_pending {
+                // Seekable once the source has loaded (the duration is known): skip the lead-in, and show none of
+                // its frames meanwhile.
+                if !self.engine.GetDuration().is_finite() {
+                    return false;
+                }
+                self.start_pending = false;
+                let _ = self.engine.SetCurrentTime(self.lead_in);
+                self.shown_pts = None;
+            }
             let Ok(pts) = self.engine.OnVideoStreamTick() else {
                 return false;
             };
+            // A lead-in frame still queued from before the jump past it: not part of the clip.
+            if self.lead_in > 0.0 && (pts as f64) / 1e7 < self.lead_in - 0.001 {
+                return false;
+            }
             // Same frame as last time (paused, or drawn faster than the video's rate): nothing to copy.
             if self.shown_pts == Some(pts) && self.texture.is_some() {
                 return false;
@@ -126,7 +165,7 @@ impl Player {
     pub fn toggle(&self) {
         unsafe {
             if self.engine.IsEnded().as_bool() {
-                let _ = self.engine.SetCurrentTime(0.0);
+                let _ = self.engine.SetCurrentTime(self.lead_in);
                 let _ = self.engine.Play();
             } else if self.engine.IsPaused().as_bool() {
                 let _ = self.engine.Play();
@@ -135,16 +174,28 @@ impl Player {
             }
         }
     }
+    /// Position on the clip's timeline.
     pub fn time(&self) -> f64 {
-        unsafe { self.engine.GetCurrentTime() }
+        if self.start_pending {
+            return 0.0;
+        }
+        let t = unsafe { self.engine.GetCurrentTime() } - self.lead_in;
+        t.clamp(0.0, self.duration())
     }
+    /// The clip's length (what the file says, without the lead-in).
     pub fn duration(&self) -> f64 {
         let d = unsafe { self.engine.GetDuration() };
-        if d.is_finite() { d } else { 0.0 }
+        if d.is_finite() {
+            (d - self.lead_in).max(0.0)
+        } else {
+            0.0
+        }
     }
     pub fn seek(&self, t: f64) {
         unsafe {
-            let _ = self.engine.SetCurrentTime(t.clamp(0.0, self.duration()));
+            let _ = self
+                .engine
+                .SetCurrentTime(self.lead_in + t.clamp(0.0, self.duration()));
         }
     }
     pub fn set_muted(&self, m: bool) {
@@ -170,6 +221,62 @@ impl Drop for Player {
             let _ = MFShutdown();
         }
     }
+}
+
+/// Seconds the video track's edit list skips at the start (the clip's decode lead-in), read from the moov at the
+/// front of the file (RBSR writes moov first, video track first). None if there is no such edit.
+fn edit_lead_in(path: &std::path::Path) -> Option<f64> {
+    use std::io::Read;
+    let mut buf = vec![0u8; 16 * 1024];
+    let n = std::fs::File::open(path).ok()?.read(&mut buf).ok()?;
+    let b = &buf[..n];
+    let find = |tag: &[u8; 4]| b.windows(4).position(|w| w == tag);
+    let be32 = |o: usize| -> Option<u64> {
+        Some(u32::from_be_bytes(b.get(o..o + 4)?.try_into().ok()?) as u64)
+    };
+    let be64 =
+        |o: usize| -> Option<u64> { Some(u64::from_be_bytes(b.get(o..o + 8)?.try_into().ok()?)) };
+    // The first elst and mdhd both belong to the first track; check it is the video track's edit list by the
+    // handler that follows.
+    let elst = find(b"elst")?;
+    let mdhd = find(b"mdhd")?;
+    let hdlr = find(b"hdlr")?;
+    if !(elst < mdhd && mdhd < hdlr) || b.get(hdlr + 12..hdlr + 16)? != b"vide" {
+        return None;
+    }
+    let ver = *b.get(elst + 4)?;
+    let count = be32(elst + 8)?;
+    let mut o = elst + 12;
+    let mut media_time = None;
+    for _ in 0..count.min(4) {
+        let mt = if ver == 1 {
+            let mt = be64(o + 8)? as i64;
+            o += 20;
+            mt
+        } else {
+            let mt = be32(o + 4)? as u32 as i32 as i64;
+            o += 12;
+            mt
+        };
+        // -1 is an empty edit (a delay), not a skip.
+        if mt >= 0 {
+            media_time = Some(mt as u64);
+            break;
+        }
+    }
+    let mver = *b.get(mdhd + 4)?;
+    let ts = if mver == 1 {
+        be32(mdhd + 8 + 16)?
+    } else {
+        be32(mdhd + 8 + 8)?
+    };
+    let mt = media_time?;
+    if ts == 0 || mt == 0 {
+        return None;
+    }
+    let secs = mt as f64 / ts as f64;
+    // A lead-in is at most a GOP or so; anything odd is ignored rather than skipping real footage.
+    (secs > 0.0 && secs < 30.0).then_some(secs)
 }
 
 /// `--seektest <clip>`: plays a clip and seeks around it the way clicks on the timeline do, logging any seek after

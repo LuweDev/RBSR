@@ -99,6 +99,9 @@ struct Inner {
     cur_seg: u32,
     /// Time of the newest video frame (for the buffered length).
     last_video_pts: i64,
+    /// Time of the oldest video frame still held in the current segment (for the buffered length; `None` until
+    /// known). Kept here so the status readout doesn't walk the whole index twice a second.
+    cur_seg_first_pts: Option<i64>,
     audio_tracks: Vec<String>,
     /// (pts, bytes) of recent video packets for the bitrate estimate.
     recent: VecDeque<(i64, u32)>,
@@ -140,6 +143,11 @@ pub struct Snapshot {
 #[derive(Clone, Copy, Default, Debug)]
 pub struct Stats {
     pub buffered_secs: f64,
+    /// QPC time the newest frame ends. On a still picture only one frame a second is encoded, but a save still
+    /// runs up to a second past it (see `snapshot`): the buffer keeps growing with the clock until then.
+    pub last_frame_end: i64,
+    /// Whether the buffer grows past `last_frame_end` like that (not H.264, which repeats frames instead).
+    pub grows_while_still: bool,
     pub bytes_used: u64,
     pub limit_bytes: u64,
     pub video_kbps: f64,
@@ -160,6 +168,7 @@ impl Ring {
                 segments: VecDeque::new(),
                 cur_seg: 0,
                 last_video_pts: 0,
+                cur_seg_first_pts: None,
                 audio_tracks: Vec::new(),
                 recent: VecDeque::new(),
                 recent_bytes: 0,
@@ -202,6 +211,7 @@ impl Ring {
             }
         }
         g.cur_seg += 1;
+        g.cur_seg_first_pts = None;
         let id = g.cur_seg;
         g.segments.push_back((id, p));
         id
@@ -259,6 +269,9 @@ impl Ring {
         });
         if hdr.stream == STREAM_VIDEO {
             g.last_video_pts = hdr.pts;
+            if hdr.seg == g.cur_seg && g.cur_seg_first_pts.is_none() {
+                g.cur_seg_first_pts = Some(hdr.pts);
+            }
             g.recent.push_back((hdr.pts, hdr.size));
             g.recent_bytes += hdr.size as u64;
             let horizon = hdr.pts - crate::util::secs_to_qpc(20.0);
@@ -289,17 +302,16 @@ impl Ring {
         }
         // What a save can actually cover: the current segment only (a clip never spans two segments, so frames
         // recorded before a settings change don't count).
-        let cur = g.cur_seg;
-        let buffered_secs = match g
-            .entries
-            .iter()
-            .find(|e| e.hdr.stream == STREAM_VIDEO && e.hdr.seg == cur)
-        {
-            Some(e) => crate::util::qpc_to_secs(g.last_video_pts - e.hdr.pts) + 1.0 / fps as f64,
+        let buffered_secs = match g.cur_seg_first_pts {
+            Some(p) => crate::util::qpc_to_secs(g.last_video_pts - p) + 1.0 / fps as f64,
             None => 0.0,
         };
+        let period = crate::util::qpc_freq() / fps as i64;
         Stats {
             buffered_secs,
+            last_frame_end: g.last_video_pts + period,
+            grows_while_still: g.cur_seg_first_pts.is_some()
+                && g.segments.back().map(|s| s.1.codec != Codec::H264).unwrap_or(false),
             bytes_used: (g.chunks.len().saturating_sub(1) * CHUNK_SIZE + g.used) as u64,
             limit_bytes: (g.limit_chunks * CHUNK_SIZE) as u64,
             video_kbps: kbps,
@@ -307,7 +319,9 @@ impl Ring {
     }
 
     /// Collects the records for "the last `secs` seconds of recorded video, ending at `end_qpc`".
-    pub fn snapshot(&self, end_qpc: i64, secs: f64) -> Option<Snapshot> {
+    /// `secs: None` is the full video: everything the buffer still holds of the current segment, from its oldest
+    /// decodable frame (the first key frame left after eviction, which can cut a GOP in half) to `end_qpc`.
+    pub fn snapshot(&self, end_qpc: i64, secs: Option<f64>) -> Option<Snapshot> {
         let g = self.inner.lock().unwrap();
         let chunk_of = |seq: u64| -> Option<Arc<Chunk>> {
             let first = g.chunks.front()?.0;
@@ -335,7 +349,11 @@ impl Ring {
         } else {
             end_qpc.clamp(last_pts + period, last_pts + freq + period)
         };
-        let start_t = end_pts - (secs * freq as f64) as i64;
+        // Full video: no start time, so the walk below runs back to the segment's oldest frame.
+        let start_t = match secs {
+            Some(s) => end_pts - (s * freq as f64) as i64,
+            None => i64::MIN / 2,
+        };
         // Walk back to the frame on screen at start_t (the first one at or before it), same segment only.
         let mut count = 0usize;
         let mut start_i = end_i;
@@ -429,18 +447,34 @@ impl Ring {
             audio,
             audio_names: g.audio_tracks.clone(),
             end_pts,
-            start_pts: start_t,
+            // Full video starts at its first shown frame; nothing before it to trim into.
+            start_pts: if secs.is_some() {
+                start_t
+            } else {
+                g.entries[key_i].hdr.pts
+            },
         })
     }
 }
 
 fn evict_oldest(g: &mut Inner) {
     if let Some((seq, chunk)) = g.chunks.pop_front() {
+        let cur = g.cur_seg;
+        let mut cur_evicted = false;
         while let Some(e) = g.entries.front() {
             if e.chunk != seq {
                 break;
             }
+            cur_evicted |= e.hdr.stream == STREAM_VIDEO && e.hdr.seg == cur;
             g.entries.pop_front();
+        }
+        if cur_evicted {
+            // The current segment's frames are at the front now: this stops within the first few entries.
+            g.cur_seg_first_pts = g
+                .entries
+                .iter()
+                .find(|e| e.hdr.stream == STREAM_VIDEO && e.hdr.seg == cur)
+                .map(|e| e.hdr.pts);
         }
         // Recycle the chunk if no save holds it.
         if Arc::strong_count(&chunk) == 1 && g.spare.len() < 2 {

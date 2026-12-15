@@ -672,6 +672,8 @@ fn process_batch(sh: &Shared, c: &mut CapState) {
                 let removed = unsafe { c.dev.device.GetDeviceRemovedReason() };
                 if removed.is_err() {
                     fail(sh, format!("device removed during capture: {e}"));
+                } else if !CONVERT_ERR_LOGGED.swap(true, Relaxed) {
+                    crate::log!("video: frame conversion failed (frame dropped, logged once): {e}");
                 }
             }
         }
@@ -693,8 +695,13 @@ fn process_batch(sh: &Shared, c: &mut CapState) {
             j.fence = v;
             let _ = tx.send(j);
         }
+    } else {
+        // Stopping: give the slots back rather than lose them.
+        sh.free.lock().unwrap().extend(jobs.iter().map(|j| j.slot));
     }
 }
+
+static CONVERT_ERR_LOGGED: AtomicBool = AtomicBool::new(false);
 
 /// Flushes a partial batch whose oldest frame has waited `max_age` (static content or a slow game).
 fn flush_partial(sh: &Shared, max_age: i64) {

@@ -156,12 +156,14 @@ fn endpoint_id(d: &IMMDevice) -> Option<String> {
 
 /// Apps (lower-case exe names without ".exe") with an audio session on the default output, and on any other output.
 /// Also: each app's output device names, for the log.
-fn output_apps() -> Option<(
+fn output_apps(
+    en: &IMMDeviceEnumerator,
+) -> Option<(
     std::collections::HashSet<String>,
     std::collections::HashSet<String>,
     std::collections::HashMap<String, Vec<String>>,
 )> {
-    let default = default_id(eRender, eConsole)?;
+    let default = default_id(en, eRender, eConsole)?;
     let (mut on_default, mut elsewhere) = (
         std::collections::HashSet::new(),
         std::collections::HashSet::new(),
@@ -169,10 +171,7 @@ fn output_apps() -> Option<(
     let mut devices: std::collections::HashMap<String, Vec<String>> =
         std::collections::HashMap::new();
     unsafe {
-        let devs = enumerator()
-            .ok()?
-            .EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)
-            .ok()?;
+        let devs = en.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE).ok()?;
         for i in 0..devs.GetCount().ok()? {
             let Ok(d) = devs.Item(i) else { continue };
             let is_default = endpoint_id(&d).is_some_and(|id| id == default);
@@ -225,15 +224,8 @@ fn output_apps() -> Option<(
 }
 
 /// Id of the current default endpoint for a flow and role.
-fn default_id(flow: EDataFlow, role: ERole) -> Option<String> {
-    unsafe {
-        endpoint_id(
-            &enumerator()
-                .ok()?
-                .GetDefaultAudioEndpoint(flow, role)
-                .ok()?,
-        )
-    }
+fn default_id(en: &IMMDeviceEnumerator, flow: EDataFlow, role: ERole) -> Option<String> {
+    unsafe { endpoint_id(&en.GetDefaultAudioEndpoint(flow, role).ok()?) }
 }
 
 impl Capture {
@@ -424,6 +416,8 @@ struct Aac {
     out_size: u32,
     provides: bool,
     pcm: Vec<i16>,
+    /// Output sample (with its buffer) handed to the encoder on every drain, made once.
+    out: Option<(IMFSample, IMFMediaBuffer)>,
 }
 
 impl Aac {
@@ -461,6 +455,7 @@ impl Aac {
                 out_size: info.cbSize.max(8192),
                 provides,
                 pcm: Vec::new(),
+                out: None,
             })
         }
     }
@@ -495,9 +490,15 @@ impl Aac {
                 let sample = if self.provides {
                     None
                 } else {
-                    let s = MFCreateSample()?;
-                    s.AddBuffer(&MFCreateMemoryBuffer(self.out_size)?)?;
-                    Some(s)
+                    if self.out.is_none() {
+                        let s = MFCreateSample()?;
+                        let b = MFCreateMemoryBuffer(self.out_size)?;
+                        s.AddBuffer(&b)?;
+                        self.out = Some((s, b));
+                    }
+                    let (s, b) = self.out.as_ref().unwrap();
+                    b.SetCurrentLength(0)?;
+                    Some(s.clone())
                 };
                 let mut db = [MFT_OUTPUT_DATA_BUFFER {
                     dwStreamID: 0,
@@ -623,6 +624,8 @@ fn audio_thread(sh: Arc<Shared>, cfg: AudioConfig, ring: Arc<Ring>) {
     let mut enc_pos: i64 = 0;
     let mut next_default_check = qpc_now();
     let mut last_outputs: Vec<String> = Vec::new();
+    // Made once for the periodic default-device checks below (a CoCreateInstance per source every 2 s otherwise).
+    let mut devenum: Option<IMMDeviceEnumerator> = None;
 
     while !sh.stop.load(Relaxed) {
         if let Some(p) = sh.pending.lock().unwrap().take() {
@@ -655,7 +658,6 @@ fn audio_thread(sh: Arc<Shared>, cfg: AudioConfig, ring: Arc<Ring>) {
             let new_names = track_names(&specs);
             if new_names != names || encoders.is_empty() {
                 names = new_names;
-                ring.set_audio_tracks(names.clone());
                 encoders = names
                     .iter()
                     .filter_map(|_| {
@@ -664,6 +666,16 @@ fn audio_thread(sh: Arc<Shared>, cfg: AudioConfig, ring: Arc<Ring>) {
                             .ok()
                     })
                     .collect();
+                // Saves write one track per registered name: only register the tracks that have an encoder
+                // (the encoders are all alike, so a failed one only shortens the list from the end).
+                if encoders.len() < names.len() {
+                    crate::log!(
+                        "audio: {} of {} AAC encoders failed to start",
+                        names.len() - encoders.len(),
+                        names.len()
+                    );
+                }
+                ring.set_audio_tracks(names[..encoders.len()].to_vec());
                 // Restart the encoder timeline at the current read position.
                 enc_pos = read_pos;
                 crate::log!("audio tracks: {:?}", names);
@@ -695,8 +707,14 @@ fn audio_thread(sh: Arc<Shared>, cfg: AudioConfig, ring: Arc<Ring>) {
         // Default device switched: reopen sources that follow it (every 2 s; cheap).
         if now >= next_default_check {
             next_default_check = now + freq * 2;
-            if sources.iter().any(|s| s.spec.beside_desktop) {
-                if let Some((on_default, elsewhere, devices)) = output_apps() {
+            if devenum.is_none() {
+                devenum = enumerator().ok();
+            }
+            if let Some(en) = devenum
+                .as_ref()
+                .filter(|_| sources.iter().any(|s| s.spec.beside_desktop))
+            {
+                if let Some((on_default, elsewhere, devices)) = output_apps(en) {
                     let seen: Vec<String> = sources
                         .iter()
                         .filter(|s| s.spec.beside_desktop)
@@ -739,7 +757,12 @@ fn audio_thread(sh: Arc<Shared>, cfg: AudioConfig, ring: Arc<Ring>) {
             }
             for s in sources.iter_mut() {
                 let moved = s.cap.as_ref().and_then(|c| c.follows.as_ref()).is_some_and(
-                    |(flow, role, id)| default_id(*flow, *role).is_some_and(|cur| &cur != id),
+                    |(flow, role, id)| {
+                        devenum
+                            .as_ref()
+                            .and_then(|en| default_id(en, *flow, *role))
+                            .is_some_and(|cur| &cur != id)
+                    },
                 );
                 let stalled = s
                     .cap
@@ -971,6 +994,7 @@ fn audio_thread(sh: Arc<Shared>, cfg: AudioConfig, ring: Arc<Ring>) {
     }
     drop(sources);
     drop(encoders);
+    drop(devenum);
     if let Some(t) = task {
         unsafe {
             let _ = AvRevertMmThreadCharacteristics(t);

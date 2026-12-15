@@ -19,9 +19,9 @@ use crate::video::{Target, VideoConfig, VideoPipeline};
 
 pub enum Cmd {
     Foreground(HWND),
-    /// Save the last `secs` seconds ending at `end_qpc`.
+    /// Save the last `secs` seconds ending at `end_qpc` (`None`: everything in the buffer).
     Save {
-        secs: f64,
+        secs: Option<f64>,
         end_qpc: i64,
     },
     Settings(Box<Settings>),
@@ -41,7 +41,12 @@ pub struct Status {
     pub paused: bool,
     pub user_paused: bool,
     pub target: String,
+    /// Buffered length as of the last frame; use `buffered_now()` for the live figure.
     pub buffered_secs: f64,
+    /// QPC time `buffered_secs` runs to, and how far past it the buffer still grows with the clock while the
+    /// picture is still (0 when it doesn't).
+    pub buffered_end: i64,
+    pub buffered_slack: f64,
     pub ram_used: u64,
     pub ram_limit: u64,
     pub kbps: f64,
@@ -50,6 +55,15 @@ pub struct Status {
     pub size: (u32, u32),
     pub fps: u32,
     pub error: String,
+}
+
+impl Status {
+    /// What a save would cover right now. Between the once-a-second frames of a still picture the buffer
+    /// still grows with the clock (a save runs to the moment it's asked for), so this doesn't stall.
+    pub fn buffered_now(&self) -> f64 {
+        let past = crate::util::qpc_to_secs(crate::util::qpc_now() - self.buffered_end);
+        self.buffered_secs + past.clamp(0.0, self.buffered_slack)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -191,13 +205,18 @@ impl Engine {
         self.on_foreground(fg);
         self.evaluate();
         loop {
-            let wait =
-                if self.cur.is_some() || self.fg_recheck.is_some() || self.restart_at.is_some() {
-                    Duration::from_millis(500)
-                } else {
-                    Duration::from_secs(2)
-                };
-            match rx.recv_timeout(wait) {
+            let busy = self.cur.is_some()
+                || self.fg_recheck.is_some()
+                || self.restart_at.is_some()
+                || self.video.is_some();
+            let got = if busy {
+                rx.recv_timeout(Duration::from_millis(500))
+            } else {
+                // Nothing recorded and nothing to look at again: tick() has no work, so sleep until a command
+                // (a foreground change, a setting, a save) instead of waking every 2 s for nothing.
+                rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
+            };
+            match got {
                 Ok(Cmd::Quit) | Err(RecvTimeoutError::Disconnected) => break,
                 Ok(c) => self.handle(c),
                 Err(RecvTimeoutError::Timeout) => {}
@@ -205,12 +224,19 @@ impl Engine {
             self.tick();
         }
         self.stop_recording();
-        // Let saves in progress finish (they hold their own chunk references).
-        for _ in 0..100 {
+        // Let saves in progress finish (they hold their own chunk references). A long clip on a slow disk can take
+        // well over ten seconds at background I/O priority, and quitting mid-write loses the clip.
+        for i in 0..1200 {
             if self.saving.load(SeqCst) == 0 {
                 break;
             }
+            if i == 100 {
+                crate::log!("quit: waiting for a save to finish");
+            }
             std::thread::sleep(Duration::from_millis(100));
+        }
+        if self.saving.load(SeqCst) != 0 {
+            crate::log!("quit: a save was still running after 2 minutes; it is lost");
         }
     }
 
@@ -598,7 +624,7 @@ impl Engine {
         self.publish();
     }
 
-    fn save(&mut self, secs: f64, end_qpc: i64) {
+    fn save(&mut self, secs: Option<f64>, end_qpc: i64) {
         let asked = secs;
         // Frames reach the buffer a little after they're captured (they're converted and encoded in small
         // batches): give the newest ones up to a quarter second, so the clip doesn't end early or on a held frame.
@@ -619,7 +645,8 @@ impl Engine {
             return;
         };
         crate::log!(
-            "save: {} video frames (skip {}), audio packets {:?}, snapshot {} us",
+            "save{}: {} video frames (skip {}), audio packets {:?}, snapshot {} us",
+            if secs.is_none() { " (full video)" } else { "" },
             snap.video.len(),
             snap.skip_frames,
             snap.audio.iter().map(|a| a.len()).collect::<Vec<_>>(),
@@ -645,10 +672,10 @@ impl Engine {
             }
             let path = crate::save::clip_path(&dir, &name);
             let t = Instant::now();
-            let ev = match crate::save::write_clip(&snap, &path, kbps) {
+            let ev = match crate::save::write_clip(snap, &path, kbps) {
                 Ok(r) => {
                     crate::log!("saved {} ({:.1} s, {} bytes) in {} ms", r.path.display(), r.secs, r.bytes, t.elapsed().as_millis());
-                    if r.secs < asked - 0.5 {
+                    if let Some(asked) = asked.filter(|a| r.secs < a - 0.5) {
                         crate::log!("save: clip is shorter than the {asked:.1} s asked for (the buffer didn't reach back that far)");
                     }
                     Event::Saved { path: r.path, secs: r.secs }
@@ -658,7 +685,6 @@ impl Engine {
                     Event::SaveFailed(e)
                 }
             };
-            drop(snap);
             events.lock().unwrap().push(ev);
             saving.fetch_sub(1, SeqCst);
             unsafe {
@@ -682,6 +708,13 @@ impl Engine {
     fn publish(&mut self) {
         let rs = self.ring.stats();
         let mut st = self.status.lock().unwrap();
+        let before = (
+            st.recording,
+            st.paused,
+            st.user_paused,
+            st.target.clone(),
+            st.error.clone(),
+        );
         st.recording = self.video.is_some();
         st.paused = self
             .video
@@ -695,6 +728,12 @@ impl Engine {
             .map(|c| c.name.clone())
             .unwrap_or_default();
         st.buffered_secs = rs.buffered_secs;
+        st.buffered_end = rs.last_frame_end;
+        st.buffered_slack = if rs.grows_while_still && st.recording && !st.paused {
+            1.0
+        } else {
+            0.0
+        };
         st.ram_used = rs.bytes_used;
         st.ram_limit = rs.limit_bytes;
         st.kbps = rs.video_kbps;
@@ -708,6 +747,23 @@ impl Engine {
             };
             st.size = (v.out_w, v.out_h);
             st.fps = v.fps;
+        }
+        // The tray tooltip follows these: tell the UI thread when one changes rather than having it poll.
+        let changed = before.0 != st.recording
+            || before.1 != st.paused
+            || before.2 != st.user_paused
+            || before.3 != st.target
+            || before.4 != st.error;
+        drop(st);
+        if changed {
+            unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(self.notify as *mut _)),
+                    WM_ENGINE_EVENT,
+                    Default::default(),
+                    Default::default(),
+                );
+            }
         }
     }
 }

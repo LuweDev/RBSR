@@ -289,10 +289,10 @@ fn run(sh: Arc<Shared>, hwnd: usize) {
                 due(t + Duration::from_millis(500))
             } else if open {
                 Duration::from_millis(250)
-            } else if connected {
-                Duration::from_millis(1000)
             } else {
-                Duration::from_millis(2000)
+                // Every change that matters (buttons, sticks, controllers arriving or leaving) signals the event;
+                // this is only a safety net, so it need not wake the thread every second or two.
+                Duration::from_millis(5000)
             }
         } else {
             Duration::from_millis(if open {

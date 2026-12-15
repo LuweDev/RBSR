@@ -82,6 +82,10 @@ float3 quad(float2 uv, bool tm) {
 float2 PSChroma(VSOut i) : SV_Target { return chromaOf(quad(i.uv, true)); }
 float PSLuma8(VSOut i) : SV_Target { return lumaOf(fetchGamma(i.uv)); }
 float2 PSChroma8(VSOut i) : SV_Target { return chromaOf(quad(i.uv, false)); }
+// Source no larger than the picture: a chroma pixel's 2x2 luma block covers at most 2x2 source texels, and one
+// bilinear tap at its centre already averages them (same space as quad: linear light for HDR, as stored for SDR).
+float2 PSChroma1(VSOut i) : SV_Target { return chromaOf(fetch(i.uv)); }
+float2 PSChroma81(VSOut i) : SV_Target { return chromaOf(fetchGamma(i.uv)); }
 "#;
 
 struct Targets {
@@ -98,6 +102,9 @@ pub struct Converter {
     ps_uv: ID3D11PixelShader,
     ps_y8: ID3D11PixelShader,
     ps_uv8: ID3D11PixelShader,
+    /// Single-tap chroma for a source no larger than the picture (HDR, SDR).
+    ps_uv1: ID3D11PixelShader,
+    ps_uv81: ID3D11PixelShader,
     cb: ID3D11Buffer,
     sampler: ID3D11SamplerState,
     raster: ID3D11RasterizerState,
@@ -164,6 +171,8 @@ impl Converter {
                 ps_uv: mk("PSChroma")?,
                 ps_y8: mk("PSLuma8")?,
                 ps_uv8: mk("PSChroma8")?,
+                ps_uv1: mk("PSChroma1")?,
+                ps_uv81: mk("PSChroma81")?,
                 cb: cb.unwrap(),
                 sampler: sampler.unwrap(),
                 raster: raster.unwrap(),
@@ -324,18 +333,21 @@ impl Converter {
         let (vw, vh) = if (sa - oa).abs() < 0.01 {
             (ow, oh)
         } else if sa > oa {
-            (ow, ((ow / sa) / 2.0).round() * 2.0)
+            (ow, (((ow / sa) / 2.0).round() * 2.0).max(2.0))
         } else {
-            (((oh * sa) / 2.0).round() * 2.0, oh)
+            ((((oh * sa) / 2.0).round() * 2.0).max(2.0), oh)
         };
         let vx = (((ow - vw) / 4.0).round() * 2.0).max(0.0);
         let vy = (((oh - vh) / 4.0).round() * 2.0).max(0.0);
         let letterbox = vw < ow || vh < oh;
 
-        let (ps_y, ps_uv) = if fp16 {
-            (self.ps_y.clone(), self.ps_uv.clone())
-        } else {
-            (self.ps_y8.clone(), self.ps_uv8.clone())
+        // Not downscaling (the usual case: recording at the game's resolution): one chroma tap instead of four.
+        let one_tap = sd.Width as f32 <= vw + 0.5 && sd.Height as f32 <= vh + 0.5;
+        let (ps_y, ps_uv) = match (fp16, one_tap) {
+            (true, false) => (self.ps_y.clone(), self.ps_uv.clone()),
+            (true, true) => (self.ps_y.clone(), self.ps_uv1.clone()),
+            (false, false) => (self.ps_y8.clone(), self.ps_uv8.clone()),
+            (false, true) => (self.ps_y8.clone(), self.ps_uv81.clone()),
         };
         // One luma pixel in source uv units (the viewport maps the source onto the vw x vh rectangle).
         let lt = [1.0 / vw, 1.0 / vh];

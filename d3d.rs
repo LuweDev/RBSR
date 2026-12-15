@@ -128,6 +128,26 @@ pub fn monitor_rect(m: HMONITOR) -> RECT {
     mi.rcMonitor
 }
 
+thread_local! {
+    static FACTORY: std::cell::RefCell<Option<IDXGIFactory6>> = const { std::cell::RefCell::new(None) };
+}
+
+/// This thread's DXGI factory, made again only when the display setup changed since (an output added or removed,
+/// HDR switched on or off: DXGI then reports the factory as no longer current). `hdr_info` runs every few seconds
+/// while recording; a new factory each time also re-enumerated every adapter.
+fn current_factory() -> Option<IDXGIFactory6> {
+    FACTORY.with(|c| {
+        let mut c = c.borrow_mut();
+        if !c
+            .as_ref()
+            .is_some_and(|f| unsafe { f.IsCurrent() }.as_bool())
+        {
+            *c = factory().ok();
+        }
+        c.clone()
+    })
+}
+
 /// HDR state of a monitor: (hdr_on, sdr_white_nits, peak_nits).
 pub fn hdr_info(mon: HMONITOR) -> (bool, f32, f32) {
     let mut hdr = false;
@@ -135,7 +155,7 @@ pub fn hdr_info(mon: HMONITOR) -> (bool, f32, f32) {
     let mut peak = 1000.0f32;
     unsafe {
         // Peak luminance and colour space from DXGI.
-        if let Ok(f) = factory() {
+        if let Some(f) = current_factory() {
             let mut i = 0;
             'outer: while let Ok(a) = f.EnumAdapters1(i) {
                 i += 1;
