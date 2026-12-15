@@ -41,13 +41,26 @@ fn main() {
     parts.resize(4, "0".into());
     let assets = std::path::Path::new(&std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("assets");
     let path_of = |name: &str| assets.join(name).display().to_string().replace('\\', "/");
+    let out_dir = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap());
+    // The manifest's assemblyIdentity version comes from Cargo.toml as well (a generated copy in OUT_DIR).
+    let manifest = out_dir.join("app.manifest");
+    std::fs::write(
+        &manifest,
+        std::fs::read_to_string("assets/app.manifest")
+            .unwrap()
+            .replace("@VER_DOT@", &parts.join(".")),
+    )
+    .unwrap();
     let rc = std::fs::read_to_string("assets/app.rc")
         .unwrap()
         .replace("@VER_COMMA@", &parts.join(","))
         .replace("@VER@", ver)
-        .replace("@MANIFEST@", &path_of("app.manifest"))
+        .replace(
+            "@MANIFEST@",
+            &manifest.display().to_string().replace('\\', "/"),
+        )
         .replace("@ICON@", &path_of("app.ico"));
-    let out = std::path::Path::new(&std::env::var("OUT_DIR").unwrap()).join("app.rc");
+    let out = out_dir.join("app.rc");
     std::fs::write(&out, rc).unwrap();
     embed_resource::compile(&out, embed_resource::NONE)
         .manifest_optional()
