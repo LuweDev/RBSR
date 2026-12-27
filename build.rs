@@ -3,6 +3,7 @@ fn main() {
     cc::Build::new()
         .cpp(true)
         .file("native/shim.cpp")
+        .file("native/preview.cpp")
         .include(tp.join("nvcodec"))
         .include(tp.join("amf"))
         .include(tp.join("vpl/include"))
@@ -25,6 +26,7 @@ fn main() {
         println!("cargo:rustc-link-lib={lib}");
     }
     println!("cargo:rerun-if-changed=native/shim.cpp");
+    println!("cargo:rerun-if-changed=native/preview.cpp");
     println!("cargo:rerun-if-changed=assets/app.rc");
     println!("cargo:rerun-if-changed=assets/app.manifest");
     println!("cargo:rerun-if-changed=assets/app.ico");

@@ -43,9 +43,17 @@ const SHELL: &[&str] = &[
     "firefox.exe",
     "brave.exe",
     "opera.exe",
+    "vivaldi.exe",
+    "librewolf.exe",
+    "zen.exe",
+    "arc.exe",
     "vlc.exe",
     "mpc-hc64.exe",
+    "mpc-be64.exe",
     "mpv.exe",
+    "potplayermini64.exe",
+    "plex.exe",
+    "kodi.exe",
     "code.exe",
     "devenv.exe",
     "obs64.exe",
@@ -332,13 +340,21 @@ fn in_windows_dir(path: &str) -> bool {
     path.to_ascii_lowercase().starts_with(win.as_str())
 }
 
-/// PIDs of running processes with this exe name.
-pub fn pids_of(exe: &str) -> Vec<u32> {
+/// First matching PID per requested audio app, in settings order. One process
+/// snapshot per refresh even when several independent tracks are enabled.
+pub fn audio_app_pids(apps: &[String]) -> Vec<Option<u32>> {
     use windows::Win32::System::Diagnostics::ToolHelp::*;
-    let mut v = Vec::new();
+    if apps.is_empty() {
+        return Vec::new();
+    }
+    let mut wanted: std::collections::HashMap<_, _> = apps
+        .iter()
+        .map(|exe| (exe.to_ascii_lowercase(), None))
+        .collect();
+    let mut missing = wanted.len();
     unsafe {
         let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
-            return v;
+            return vec![None; apps.len()];
         };
         let mut e = PROCESSENTRY32W {
             dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
@@ -346,8 +362,16 @@ pub fn pids_of(exe: &str) -> Vec<u32> {
         };
         if Process32FirstW(snap, &mut e).is_ok() {
             loop {
-                if from_wide(&e.szExeFile).eq_ignore_ascii_case(exe) {
-                    v.push(e.th32ProcessID);
+                let mut name = from_wide(&e.szExeFile);
+                name.make_ascii_lowercase();
+                if let Some(pid) = wanted.get_mut(&name)
+                    && pid.is_none()
+                {
+                    *pid = Some(e.th32ProcessID);
+                    missing -= 1;
+                    if missing == 0 {
+                        break;
+                    }
                 }
                 if Process32NextW(snap, &mut e).is_err() {
                     break;
@@ -356,7 +380,9 @@ pub fn pids_of(exe: &str) -> Vec<u32> {
         }
         let _ = CloseHandle(snap);
     }
-    v
+    apps.iter()
+        .map(|name| wanted[&name.to_ascii_lowercase()])
+        .collect()
 }
 
 /// Running apps that have a visible window: (exe, title) for the "add an app" picker.
@@ -393,6 +419,6 @@ pub fn audio_app_candidates() -> Vec<(String, String)> {
     unsafe {
         let _ = EnumWindows(Some(cb), LPARAM(&mut v as *mut _ as isize));
     }
-    v.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+    v.sort_by_cached_key(|e| e.0.to_lowercase());
     v
 }

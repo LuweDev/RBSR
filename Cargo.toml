@@ -1,6 +1,6 @@
 [package]
 name = "instant-replay"
-version = "1.8.0"
+version = "2.9.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
 description = "Lightweight instant replay recorder for Windows 11"
@@ -11,6 +11,7 @@ name = "RBSR"
 path = "src/main.rs"
 
 [dependencies]
+memchr = "2"
 egui = { version = "0.38", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -33,6 +34,7 @@ features = [
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
+    "Win32_Graphics_Imaging",
     "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_Security_Cryptography",
@@ -42,6 +44,7 @@ features = [
     "Win32_Media_MediaFoundation",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
+    "Win32_System_DataExchange",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
@@ -83,3 +86,8 @@ debug = false
 [profile.dev]
 opt-level = 1
 panic = "abort"
+
+[dev-dependencies.windows]
+version = "0.101"
+features = ["Win32_System_ProcessStatus"]
+

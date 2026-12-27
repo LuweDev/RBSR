@@ -176,6 +176,10 @@ pub fn hdr_info(mon: HMONITOR) -> (bool, f32, f32) {
                 }
             }
         }
+        // The white level below only matters on an HDR display, and this runs every few seconds while recording.
+        if !hdr {
+            return (false, white, peak);
+        }
         // SDR white level ("SDR content brightness") from the display configuration.
         let mut mi = MONITORINFOEXW::default();
         mi.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
@@ -223,9 +227,6 @@ pub fn hdr_info(mon: HMONITOR) -> (bool, f32, f32) {
                 }
             }
         }
-    }
-    if !hdr {
-        white = 80.0;
     }
     (hdr, white, peak.max(white * 1.5))
 }

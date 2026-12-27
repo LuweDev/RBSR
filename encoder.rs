@@ -31,6 +31,7 @@ pub struct Encoder {
     h: *mut c_void,
     _ctx: Box<Ctx>,
     pub codec: Codec,
+    pub pipelined: bool,
     pub vendor_name: &'static str,
     // The encoder registers these textures without holding references: keep them (and the device) alive.
     _pool: Vec<ID3D11Texture2D>,
@@ -48,6 +49,7 @@ pub struct EncParams {
     pub quality: i32,
     pub prefer_av1: bool,
     pub force_h264: bool,
+    pub pipeline: bool,
 }
 
 pub fn vendor_name(v: i32) -> &'static str {
@@ -110,6 +112,7 @@ impl Encoder {
                         / 2,
                     gop_frames: p.gop,
                     quality: p.quality,
+                    pipeline: i32::from(p.pipeline && v == 1),
                 };
                 let mut ctx = Box::new(Ctx {
                     sink: make_sink(codec),
@@ -132,6 +135,7 @@ impl Encoder {
                         h,
                         _ctx: ctx,
                         codec,
+                        pipelined: unsafe { ir_enc_is_pipelined(h) != 0 },
                         vendor_name: vendor_name(v),
                         _pool: pool.to_vec(),
                         _dev: dev.clone(),
@@ -144,11 +148,16 @@ impl Encoder {
                 errors.push(msg);
             }
         }
+        if errors.is_empty() {
+            errors.push("this GPU has no supported hardware encoder".into());
+        }
         Err(errors.join("; "))
     }
 
-    pub fn encode(&mut self, slot: usize, idx: u64, key: bool) -> Result<(), String> {
-        if unsafe { ir_enc_encode(self.h, slot as i32, idx, key as i32) } != 0 {
+    /// When more is true the caller must keep this texture until the next
+    /// submission returns. The final job in each batch always drains the encoder.
+    pub fn encode(&mut self, slot: usize, idx: u64, key: bool, more: bool) -> Result<(), String> {
+        if unsafe { ir_enc_encode(self.h, slot as i32, idx, key as i32, more as i32) } != 0 {
             return Ok(());
         }
         let mut buf = [0u8; 256];

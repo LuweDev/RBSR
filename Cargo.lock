@@ -297,11 +297,12 @@ dependencies = [
 
 [[package]]
 name = "instant-replay"
-version = "1.8.0"
+version = "2.9.0"
 dependencies = [
  "cc",
  "egui",
  "embed-resource",
+ "memchr",
  "serde",
  "serde_json",
  "windows",

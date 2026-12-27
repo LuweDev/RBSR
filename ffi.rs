@@ -15,6 +15,7 @@ pub struct IrEncConfig {
     pub max_bitrate_kbps: u32,
     pub gop_frames: u32,
     pub quality: i32,
+    pub pipeline: i32,
 }
 
 pub type IrPacketFn = unsafe extern "C" fn(
@@ -34,6 +35,8 @@ pub struct IrPadState {
     pub ly: f32,
     pub lt: f32,
     pub rt: f32,
+    pub sony: u32,
+    pub generation: u32,
 }
 
 pub const PAD_A: u32 = 1 << 0;
@@ -64,15 +67,23 @@ unsafe extern "C" {
         err: *mut u8,
         err_len: i32,
     ) -> *mut c_void;
-    pub fn ir_enc_encode(h: *mut c_void, slot: i32, frame_idx: u64, force_key: i32) -> i32;
+    pub fn ir_enc_is_pipelined(h: *mut c_void) -> i32;
+    pub fn ir_enc_encode(
+        h: *mut c_void,
+        slot: i32,
+        frame_idx: u64,
+        force_key: i32,
+        more: i32,
+    ) -> i32;
     pub fn ir_enc_flush(h: *mut c_void);
     pub fn ir_enc_last_error(h: *mut c_void, buf: *mut u8, len: i32) -> i32;
     pub fn ir_enc_destroy(h: *mut c_void);
 
+    pub fn ir_preview(file: *mut c_void, size: u64, offset: u64, ticks: u64) -> *mut c_void;
     pub fn ir_pad_init() -> i32;
     /// 2: `wake` is signalled on input changes, 1: the caller has to poll, 0: failed.
     pub fn ir_pad_start(wake: *mut c_void) -> i32;
-    pub fn ir_pad_poll(out: *mut IrPadState) -> i32;
+    pub fn ir_pad_poll(out: *mut IrPadState, open: u32) -> i32;
     pub fn ir_pad_rumble(low: f32, high: f32);
     pub fn ir_pad_shutdown();
 }

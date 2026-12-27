@@ -88,6 +88,14 @@ pub fn init_log(name: &str) {
         .open(&path)
         .ok();
     let _ = LOG.set(Mutex::new(f));
+    // A windowed app has no console: without this a crash leaves no trace.
+    std::panic::set_hook(Box::new(|info| {
+        let thread = std::thread::current();
+        log_line(&format!(
+            "PANIC in thread {}: {info}",
+            thread.name().unwrap_or("?")
+        ));
+    }));
 }
 
 pub fn log_line(msg: &str) {

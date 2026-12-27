@@ -82,7 +82,16 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 == Rust crates ==
-egui (MIT OR Apache-2.0), windows / windows-core (MIT OR Apache-2.0), serde / serde_json (MIT OR Apache-2.0).
-egui's bundled fonts: Ubuntu-Light, Noto Emoji and emoji-icon-font (SIL Open Font License 1.1), Hack (MIT / Bitstream Vera).
+MIT OR Apache-2.0: accesskit, ahash, arrayvec, bitflags, cfg-if, ecolor, egui, either, emath, epaint, euclid, font-types, guillotiere, hashbrown, itertools, itoa, lock_api, log, num-traits, once_cell, parking_lot, parking_lot_core, polycool, profiling, read-fonts, scopeguard, serde, serde_core, serde_json, skrifa, smallvec, stable_deref_trait, thiserror, unicode-segmentation, windows, windows-collections, windows-core, windows-future, windows-link, windows-numerics, windows-reference, windows-result, windows-strings, windows-threading, windows-time
+Apache-2.0 OR MIT: color, fearless_simd, kurbo, linebender_resource_handle, nohash-hasher, peniko, uuid, vello_common, vello_cpu
+MIT: harfrust, zmij
+Unicode-3.0: yoke, zerofrom
+Zlib OR Apache-2.0 OR MIT: bytemuck
+Zlib: foldhash
+Unlicense OR MIT: memchr
+Apache-2.0 OR GPL-2.0-only: self_cell
+Apache-2.0: unicode-general-category
+(MIT OR Apache-2.0) AND Unicode-3.0: unicode-properties
+BSD-2-Clause OR Apache-2.0 OR MIT: zerocopy
 
 Segoe UI and Segoe Fluent Icons are loaded from Windows at run time and are not redistributed.
